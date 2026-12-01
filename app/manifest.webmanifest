@@ -1,0 +1,26 @@
+{
+  "name": "Sweetex Clothing Staff",
+  "short_name": "Sweetex Clothi Staff",
+  "description": "Staff app for Sweetex Clothing: till, stock, orders, money and reports",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f6f4ef",
+  "theme_color": "#2F4A43",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "id": "sweetexcloth-staff"
+}
