@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.1.1';
+const APP_VERSION = '2.2.1';
 const PIN_ROUNDS_DEFAULT = 100;
 const ICON_SRC = (typeof window !== 'undefined' && window.SM_ICON) || 'icons/icon-192.png';
 const AUTO_SYNC_MS = 120000;   // push + pull every 2 minutes while the app is open
@@ -142,8 +142,8 @@ const ICONS = {
 };
 const icon = (name, size) => `<svg class="i ${size || ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-const fmtUSD = (n) => '$' + num(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const fmtLRD = (n) => 'L$' + Math.round(num(n)).toLocaleString('en-US');
+const fmtUSD = (n) => curSym('USD') + num(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtLRD = (n) => (curTwo() ? curSym('LRD') + Math.round(num(n)).toLocaleString('en-US') : '');
 const fmtCur = (n, c) => (c === 'USD' ? fmtUSD(n) : fmtLRD(n));
 const fmtQty = (q) => (Math.round(num(q) * 100) / 100).toLocaleString('en-US');
 const fmtDate = (d) => { const x = new Date(d); return isNaN(x) ? '' : x.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); };
@@ -210,7 +210,7 @@ function gasCall(payload) {
   });
 }
 
-async function api(action, body = {}, opts = {}) {
+async function apiRaw(action, body = {}, opts = {}) {
   if (GAS) {
     const payload = Object.assign({ action }, body);
     if (S.cfg && S.cfg.deviceId) { payload.deviceId = S.cfg.deviceId; payload.deviceKey = S.cfg.deviceKey; }
@@ -318,6 +318,7 @@ async function sync(manual) {
       const batch = pending.slice(i, i + PUSH_BATCH);
       const res = await api('push', { records: batch.map((q) => q.rec) });
       const ok = new Set(res.accepted.concat(res.duplicates));
+      if (res.accepted.length) S._pushed = true;
       const rej = {}; res.rejected.forEach((r) => { rej[r.id] = r; });
       batch.forEach((q) => {
         if (ok.has(q.rec.id)) q.status = 'sent';
@@ -338,6 +339,7 @@ async function sync(manual) {
       logout();
     }
     if (manual) toast('Synced', 'ok');
+    try { if (S._pushed) { S._pushed = false; afterPush(); } prefetch(); } catch (e2) { /* ignore */ }
   } catch (e) {
     S.lastError = e.message;
     if (e.code === 'DEVICE_BLOCKED' || e.code === 'DEVICE_AUTH') {
@@ -459,7 +461,7 @@ async function boot() {
 
 function defaultView() {
   if (store().Type === 'SHOP' && can('POS_SELL')) return 'pos';
-  if (store().Type === 'HQ') return canAny('REPORTS_ALL', 'REPORTS_STORE') ? 'reports' : 'admin';
+  if (store().Type === 'HQ') return canAny('REPORTS_ALL', 'REPORTS_STORE') ? 'home' : 'admin';
   return 'stock';
 }
 
@@ -532,13 +534,14 @@ function hexToRgb(h) { const m = /^#?([0-9a-f]{6})$/i.exec(String(h || '').trim(
 function rgbToHex(r, g, b) { return '#' + [r, g, b].map((x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, '0')).join(''); }
 function mix(c1, c2, t) { return rgbToHex(c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t); }
 const BRAND = Object.assign({ name: 'Store Manager', color: '#0F766E' }, window.SM_BRAND || {});
-function themeColor() { return (S.snap && store().Color) || setting('ThemeColor') || BRAND.color; }
+/* themeColor(): see v2.2 below */
 function applyTheme() {
   let mode = 'auto';
   try { mode = localStorage.getItem(lsKey('sm-mode')) || 'auto'; } catch (e) { /* ignore */ }
   const dark = mode === 'dark' || (mode === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
   const root = document.documentElement;
   root.dataset.theme = dark ? 'dark' : 'light';
+  root.dataset.look = myLook();
   const rgb = hexToRgb(themeColor()) || [15, 118, 110];
   const lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
   root.style.setProperty('--brand', rgbToHex(...rgb));
@@ -763,6 +766,7 @@ async function doLogin() {
 
 function logout() {
   S.viewCache = null; S.adminAt = null;
+  S.vc = null; S.home = null; S.sup = null; S.pv = null; S.jobs = null; S.contracts = null; S.ui.supTried = false; S.ui.conTried = false;
   S.session = null; S.cart = { lines: [], discountUSD: 0, customerId: '' }; S.admin = null;
   KV.del('session');
   render();
@@ -779,13 +783,14 @@ function navItems() {
   ['reports', 'admin'].forEach((v) => {
     if (items.some((i) => i[0] === v)) return;
     const it = full.find((i) => i[0] === v);
-    if (it) items.splice(items.length - 1, 0, it);
+    if (it) items.splice(items.length - 2, 0, it);
   });
   return items;
 }
 function navItemsBase() {
   const shop = store().Type === 'SHOP';
   const items = [];
+  if (canAny('REPORTS_STORE', 'REPORTS_ALL')) items.push(['home', 'home', 'Home']);
   if (shop && can('POS_SELL')) items.push(['pos', 'cart', 'Sell']);
   if (shop && feature('OnlineShop') && can('ORDERS_MANAGE') && (bool(store().OnlineShop) || (S.snap.orders || []).length)) { const n = newOrderCount(); items.push(['orders', 'bag', 'Orders' + (n ? ' · ' + n : '')]); }
   if (store().Type !== 'HQ') items.push(['stock', 'box', 'Stock']);
@@ -795,8 +800,10 @@ function navItemsBase() {
   if (feature('Contracts') && can('CONTRACT_MANAGE')) items.push(['contracts', 'file', 'Quotes & invoices']);
   if (shop && canAny('POS_SELL', 'REPORTS_STORE')) items.push(['receipts', 'receipt', 'Receipts']);
   if (shop && feature('Shifts') && can('SHIFT_OPEN_CLOSE')) items.push(['shift', 'clock', 'Shift']);
+  if (feature('Suppliers') && canAny('SUPPLIER_MANAGE', 'SUPPLIER_PAY', 'STOCK_INTAKE')) items.push(['suppliers', 'truck', 'Suppliers']);
   if (canAny('REPORTS_STORE', 'REPORTS_ALL')) items.push(['reports', 'chart', 'Reports']);
   if (canAny('STORE_MANAGE', 'USER_MANAGE', 'DEVICE_MANAGE', 'PRODUCT_MANAGE', 'SETTINGS_MANAGE', 'RATE_SET_GLOBAL', 'RATE_SET_STORE', 'PRICE_MANAGE', 'SHOP_MANAGE', 'FEATURES_MANAGE')) items.push(['admin', 'sliders', 'Admin']);
+  items.push(['help', 'book', 'Help']);
   items.push(['sync', 'sync', 'Sync']);
   return items;
 }
@@ -813,14 +820,14 @@ function viewShell() {
   if (!items.some((i) => i[0] === S.view) && !(S.view === 'count' && items.some((i) => i[0] === 'stock'))) S.view = items[0][0];
   const st = store();
   const u = S.session.user;
-  const views = { pos: viewPOS, stock: viewStock, count: viewCount, transfers: viewTransfers, money: viewMoney, customers: viewCustomers,
+  const views = { home: viewHome, suppliers: viewSuppliers, help: viewHelp, pos: viewPOS, stock: viewStock, count: viewCount, transfers: viewTransfers, money: viewMoney, customers: viewCustomers,
     shift: viewShift, reports: () => readOnly(viewReports, false), admin: () => readOnly(viewAdmin, true), sync: viewSync, orders: viewOrders, contracts: viewContracts, receipts: viewReceipts };
   const typeLabel = st.Type === 'WAREHOUSE' ? 'Warehouse' : st.Type === 'HQ' ? 'Head office' : 'Shop';
   return `<div class="shell">
     <header class="topbar">
       <div class="store-id"><div class="logo">${brandLogo(st)}</div>
         <div class="t"><div class="n">${esc(st.Name)}</div><div class="b">${esc(setting('BusinessName') || '')} · ${typeLabel}</div></div></div>
-      <button class="pill rate-pill" data-act="go" data-view="${can('RATE_SET_GLOBAL') || can('RATE_SET_STORE') ? 'admin' : S.view}" title="Exchange rate">${icon('swap', 'sm')}<span class="hide-sm">1 USD =</span> ${rate()}<span class="hide-sm"> LRD</span></button>
+      ${curTwo() ? `<button class="pill rate-pill" data-act="go" data-view="${can('RATE_SET_GLOBAL') || can('RATE_SET_STORE') ? 'admin' : S.view}" title="Exchange rate">${icon('swap', 'sm')}<span class="hide-sm">1 ${esc(curName('USD'))} =</span> ${rate()}<span class="hide-sm"> ${esc(curName('LRD'))}</span></button>` : ''}
       ${syncChip()}
       <button class="me" data-act="logout" title="Log out"><span class="avatar">${esc(initials(u.FullName))}</span>
         <span class="who">${esc(u.FullName.split(' ')[0])}<span>${feature('Staff') ? esc((S.session.role && S.session.role.RoleName) || '') : ''}</span></span>${icon('logout', 'sm')}</button>
@@ -829,7 +836,7 @@ function viewShell() {
       <div class="brandmark"><div class="logo">${brandLogo(st)}</div><div><div class="n">${esc(st.Name)}</div><div class="b">${esc(setting('BusinessName') || '')}</div></div></div>
       ${(() => {
         // on phones: the 4 most-used screens + "More"; laptops/tablets show everything in the side bar
-        const RANK = { pos: 1, orders: 2, stock: 3, money: 4, reports: 5, contracts: 6, customers: 7, receipts: 8, transfers: 9, shift: 10, admin: 11, sync: 12 };
+        const RANK = { home: 0.5, pos: 1, orders: 2, stock: 3, money: 4, reports: 5, contracts: 6, customers: 7, receipts: 8, suppliers: 9, transfers: 9.5, shift: 10, admin: 11, help: 11.5, sync: 12 };
         const main = items.length > 5 ? items.slice().sort((a, b) => (RANK[a[0]] || 50) - (RANK[b[0]] || 50)).slice(0, 4).map((i) => i[0]) : items.map((i) => i[0]);
         const extraOn = main.indexOf(S.view) < 0;
         return items.map((i) => `<button class="${S.view === i[0] ? 'on' : ''} ${main.indexOf(i[0]) < 0 ? 'xtra' : ''}" data-act="go" data-view="${i[0]}">${icon(i[1])}<span>${i[2]}</span></button>`).join('') +
@@ -950,12 +957,7 @@ function colourSwatch(c) {
 }
 
 function lineUSD(l) { return toUSD(l.unitPrice * l.qty, l.priceCurrency); }
-function cartTotals() {
-  const sub = S.cart.lines.reduce((t, l) => t + lineUSD(l), 0);
-  const disc = Math.min(num(S.cart.discountUSD), sub);
-  const total = Math.max(0, sub - disc);
-  return { sub, disc, total, totalLRD: total * rate() };
-}
+/* cartTotals(): see v2.2 below */
 
 function cartPanel() {
   const t = cartTotals();
@@ -1030,22 +1032,18 @@ let co = null; // checkout state { tenders: [], method, amount, changeCurrency }
 /* payment types: payTypes() in v2.1.1 below (Admin → Owner settings → Payment types) */
 
 function openCheckout() {
-  co = { tenders: [], method: firstActiveMethod(), changeCurrency: 'LRD' };
+  co = { tenders: [], method: firstActiveMethod(), changeCurrency: curTwo() ? 'LRD' : 'USD' };
   showModal(checkoutModal);
 }
 
-function coPaid() {
-  const t = cartTotals();
-  const paidUSD = co.tenders.reduce((s, x) => s + toUSD(x.amount, x.currency), 0);
-  return { t, paidUSD, remainUSD: t.total - paidUSD };
-}
+/* coPaid(): see v2.2 below */
 
 /* checkoutModal(): see v2.1.1 below */
 /** Live line under the amount: change to give, or what is still missing. */
 function coLive(typed) {
   const { remainUSD } = coPaid();
   const m = payTypes().find((x) => x[0] === co.method);
-  const usd = m[2] === 'USD' ? num(typed) : num(typed) / rate();
+  const usd = (m[2] === 'USD' ? num(typed) : num(typed) / rate()) / feeMul(m[0]);
   const diff = usd - remainUSD;
   if (!(num(typed) > 0)) return '<span class="muted">Type the amount the customer gives you</span>';
   if (diff >= -0.005) {
@@ -1069,7 +1067,8 @@ function finishSale() {
     discountUSD: r2(t.disc), discountReason: t.disc ? (S.cart.discountReason || undefined) : undefined,
     creditApprovedBy: co.approvedBy || undefined,
     payments: co.tenders.map((x) => ({ method: x.method, currency: x.currency, amount: x.amount, reference: x.reference || undefined })),
-    changeCurrency: co.changeCurrency
+    changeCurrency: co.changeCurrency,
+    feeUSD: r2(coPaid().feeUSD) || undefined, taxUSD: t.tax || undefined, taxMode: t.taxMode || undefined
   });
   rec._names = S.cart.lines.map((l) => l.name);
   if (S.cart.orderId) enqueue('orderStatus', { orderId: S.cart.orderId, status: 'PAID', saleId: rec.id });
@@ -1094,8 +1093,9 @@ function receiptHTML(r) {
       <div class="l"><span>${fmtQty(i.qty)} × ${fmtCur(i.unitPrice, i.priceCurrency)}</span><span>${fmtCur(i.unitPrice * i.qty, i.priceCurrency)}</span></div>`;
   }).join('');
   const total = sub - num(r.discountUSD);
+  const grand = grandOf(r, total);
   const paid = r.payments.reduce((s, p) => s + toUSDAt(p.amount, p.currency, rt), 0);
-  const changeUSD = Math.max(0, paid - total);
+  const changeUSD = Math.max(0, paid - grand);
   const cust = r.customerId ? customers().find((c) => c.CustomerID === r.customerId) : null;
   return `<div class="receipt">
     <div class="c"><b>${esc(st.ReceiptHeader || st.Name)}</b><br>${esc(st.Address || '')}<br>${esc(st.Phone || '')}</div><hr>
@@ -1105,9 +1105,9 @@ function receiptHTML(r) {
     ${cust ? `<div class="l"><span>Customer</span><span>${esc(cust.Name)}</span></div>` : ''}<hr>
     ${lines}<hr>
     ${num(r.discountUSD) ? `<div class="l"><span>Discount</span><span>−${fmtUSD(r.discountUSD)}</span></div>` : ''}
-    <div class="l"><b>TOTAL USD</b><b>${fmtUSD(total)}</b></div>
-    <div class="l"><b>TOTAL LRD</b><b>${fmtLRD(total * rt)}</b></div>
-    <div class="l small"><span>Rate</span><span>1 USD = ${rt} LRD</span></div><hr>
+    ${taxFeeLines(r, total).map((x) => `<div class="l"><span>${esc(x[0])}</span><span>${x[1]}</span></div>`).join('')}
+    <div class="l"><b>TOTAL ${esc(curName('USD'))}</b><b>${fmtUSD(grand)}</b></div>
+    ${curTwo() ? `<div class="l"><b>TOTAL ${esc(curName('LRD'))}</b><b>${fmtLRD(grand * rt)}</b></div><div class="l small"><span>Rate</span><span>${rateText(rt)}</span></div>` : ''}${taxTin()}<hr>
     ${r.payments.map((p) => `<div class="l"><span>${esc(payLabel(p.method))}${p.reference ? '<br><small>Ref. ' + esc(p.reference) + '</small>' : ''}</span><span>${fmtCur(p.amount, p.currency)}</span></div>`).join('')}
     ${changeUSD > 0.004 ? `<div class="l"><b>Change</b><b>${r.changeCurrency === 'USD' ? fmtUSD(changeUSD) : fmtLRD(changeUSD * rt)}</b></div>` : ''}
     <hr><div class="c">${esc(st.ReceiptFooter || 'Thank you!')}</div></div>`;
@@ -1140,17 +1140,7 @@ function customerPicker() {
       ${canAny('CUSTOMER_MANAGE', 'CREDIT_SALE') ? `<button class="btn primary" data-act="new-customer">${icon('plus', 'sm')} New ${esc(lc(L('customer')))}</button>` : ''}</div>`;
 }
 
-function customerForm(c) {
-  c = c || {};
-  return `<div class="modal-head"><h2>${c.CustomerID ? 'Edit' : 'New'} customer</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
-    <form data-form="customer" data-id="${esc(c.CustomerID || '')}">
-      <div class="field"><label>Name</label><input name="name" type="text" required value="${esc(c.Name || '')}"></div>
-      <div class="grid2"><div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(c.Phone || '')}"></div>
-      <div class="field"><label>Credit limit (USD)</label><input name="limit" type="number" step="any" value="${esc(c.CreditLimitUSD || '')}" ${can('CUSTOMER_MANAGE') ? '' : 'disabled'}></div></div>
-      <div class="field"><label>E-mail (for invoices and receipts)</label><input name="email" type="email" value="${esc(c.Email || '')}"></div>
-      <div class="field"><label>Notes</label><input name="notes" type="text" value="${esc(c.Notes || '')}"></div>
-      <button class="btn primary block" type="submit">Save</button></form>`;
-}
+/* customerForm(): see v2.2 below */
 
 /* =====================================================================
  * Online orders (from the WhatsApp shop)
@@ -1205,7 +1195,7 @@ function orderCard(o) {
   }
   return `<div class="card order">
     <div class="row between"><div><b class="ono">${esc(o.OrderNo)}</b> <span class="badge ${ORDER_BADGE[o.Status] || ''}">${esc(o.Status)}${o._pending ? ' · not synced' : ''}</span>
-      <div class="muted small">${fmtDate(o.CreatedAt)}</div><div class="osum">${items.length} item${items.length === 1 ? '' : 's'} · ${o.Method === 'DELIVERY' ? 'Delivery' + (o.Place ? ' – ' + esc(o.Place) : '') : 'Pickup' + (o.Place ? ' – ' + esc(o.Place) : '')}</div></div>
+      <div class="muted small">${fmtDate(o.CreatedAt)}</div><div class="osum">${items.length} item${items.length === 1 ? '' : 's'} · ${o.Method === 'DELIVERY' ? 'Delivery' + (o.Place ? ' – ' + esc(o.Place) : '') : 'Pickup' + (o.Place ? ' – ' + esc(o.Place) : '')}${o.PayMethod ? ' · pays ' + (o.PayMethod === 'COD' ? 'cash' : esc(payLabel(o.PayMethod))) + (num(o.PayFeePct) ? ' (+' + num(o.PayFeePct) + '% fee)' : '') : ''}</div></div>
       <div class="right"><div class="ototal">${fmtUSD(o.TotalUSD)}</div><div class="muted small">${fmtLRD(o.TotalLRD)}</div></div></div>
     <div class="ocust"><span class="avatar">${esc(initials(o.CustomerName))}</span><div><b>${esc(o.CustomerName)}</b><div class="muted small">${esc(o.CustomerPhone)}</div></div></div>
     <div class="ometa">${o.Method === 'DELIVERY' ? `${icon('truck', 'sm')} <span><b>Delivery${o.Place ? ' – ' + esc(o.Place) : ''}</b> · ${esc(o.Address || '')}</span>` : `${icon('store', 'sm')} <span><b>Pickup</b> · ${esc(o.Place || 'at the shop')}</span>`}</div>
@@ -1737,18 +1727,7 @@ function linesEditor(kind) {
     <button class="btn sm" type="button" data-act="line-add" data-kind="${kind}">${icon('plus', 'sm')} Add item</button>`;
 }
 
-function intakeModal() {
-  const sups = S.snap.suppliers || [];
-  if (!feature('Suppliers')) return intakeSimple();
-  return `<div class="modal-head"><h2>Receive stock from supplier</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
-    <form data-form="intake">
-      <div class="grid2"><div class="field"><label>Supplier</label><select name="supplierId"><option value="">— none —</option>${sups.map((s) => `<option value="${esc(s.SupplierID)}">${esc(s.Name)}</option>`).join('')}</select></div>
-      <div class="field"><label>Invoice no.</label><input name="invoiceNo" type="text"></div></div>
-      <div class="grid2"><div class="field"><label>Currency of costs</label><select name="currency"><option>USD</option><option>LRD</option></select></div>
-      <div class="field"><label>Amount paid now</label><input name="paid" type="number" step="any" value="0"></div></div>
-      <label>Items</label>${linesEditor('intake')}
-      <button class="btn primary block" style="margin-top:1rem" type="submit">Save intake</button></form>`;
-}
+/* intakeModal(): see v2.2 below */
 
 /* adjustModal(): see v2.1.1 below */
 
@@ -1928,30 +1907,10 @@ function viewMoney() {
         <div class="searchbox">${icon('search')}<input id="m-q" type="text" placeholder="Search description, paid to, amount" value="${esc(S.ui.mQ || '')}" data-input="m-q"></div>
         <select data-input="m-type"><option value="">Expenses + income</option><option value="expense" ${fType === 'expense' ? 'selected' : ''}>Expenses</option><option value="income" ${fType === 'income' ? 'selected' : ''}>Income</option></select>
         <select data-input="m-cat"><option value="">All categories</option>${allCats.map((c) => `<option ${c === fCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-      <div class="m-list">${list.map((e) => `<div class="m-row ${e.status === 'DELETED' ? 'del' : ''}">
-          <span class="m-ic ${e.type}">${icon(e.type === 'expense' ? 'cash' : 'wallet', 'sm')}</span>
-          <span class="grow"><b>${esc(e.category)}</b>${e.notInProfit ? ' <span class="badge">not in profit</span>' : ''}${e.status === 'EDITED' ? ' <span class="badge brand">edited</span>' : ''}${e.unsynced ? ' <span class="badge warn">not synced</span>' : ''}${e.status === 'DELETED' ? ` <span class="badge bad">deleted</span>` : ''}
-            <div class="muted small">${fmtDate(e.timestamp)}${e.description ? ' · ' + esc(e.description) : ''}${e.party ? ' · ' + (e.type === 'expense' ? 'to ' : 'from ') + esc(e.party) : ''} · ${esc(userName(e.userId))}${e.status === 'DELETED' && e.deleteReason ? ' · reason: ' + esc(e.deleteReason) : ''}</div></span>
-          <span class="right num"><b class="${e.type === 'expense' ? 'neg' : 'pos'}">${e.type === 'expense' ? '−' : '+'}${fmtCur(e.amount, e.currency)}</b>
-            <div class="muted small">${e.currency === 'USD' ? fmtLRD(e.amountLRD) : fmtUSD(e.amountUSD)}</div></span>
-          ${e.canEdit && e.status !== 'DELETED' ? `<span class="m-acts"><button class="btn sm ghost" data-act="money-edit" data-id="${esc(e.id)}">Edit</button><button class="btn sm ghost danger" data-act="money-del" data-id="${esc(e.id)}" title="Delete">${icon('trash', 'sm')}</button></span>` : '<span class="m-acts"></span>'}
-        </div>`).join('') || '<div class="empty">No entries match.</div>'}</div></div>`;
+      <div class="m-list">${moneyListHtml(list) || '<div class="empty">No entries match.</div>'}</div></div>`;
 }
 
-function moneyForm(t, e) {
-  const cats = moneyCats(t).map((c) => c.Name);
-  if (e && cats.indexOf(e.category) < 0) cats.unshift(e.category);
-  const dt = e ? new Date(e.timestamp) : new Date();
-  const dstr = new Date(dt.getTime() - dt.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
-  return `<div class="grid2"><div class="field"><label>Category</label><select name="category" required>${cats.map((c) => `<option ${e && e.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-        <div class="field"><label>${t === 'expense' ? 'Paid to' : 'Received from'}</label><input name="party" type="text" value="${esc(e ? e.party : '')}"></div></div>
-      <div class="field"><label>Description</label><input name="description" type="text" value="${esc(e ? e.description : '')}"></div>
-      <div class="grid2"><div class="field"><label>Currency</label><select name="currency"><option ${e && e.currency === 'LRD' ? 'selected' : ''}>LRD</option><option ${e && e.currency === 'USD' ? 'selected' : ''}>USD</option></select></div>
-        <div class="field"><label>Amount</label><input name="amount" type="number" step="any" min="0" required value="${e ? esc(e.amount) : ''}" class="bigin"></div></div>
-      ${e ? '' : `<div class="field"><label>${t === 'expense' ? 'Paid from' : 'Received into'}</label><div class="seg pot-seg">${POT_NAMES.map((k, i) => `<label><input type="radio" name="pot" value="${k[0]}" ${i ? '' : 'checked'}> ${k[1]}</label>`).join('')}</div></div>`}
-      ${e ? `<div class="field"><label>Date</label><input name="date" type="date" value="${dstr}" max="${new Date().toISOString().slice(0, 10)}"></div>
-        <p class="muted small">The exchange rate stays the one used on the day it was first recorded${e.rate ? ' (' + fmtQty(e.rate) + ')' : ''}, so older reports don't change.</p>` : ''}`;
-}
+/* moneyForm(): see v2.2 below */
 function moneyNewModal() {
   const t = S.ui.moneyTab;
   return `<div class="modal-head"><h2>${t === 'expense' ? 'New expense' : 'New income'}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
@@ -1994,6 +1953,7 @@ const MONEY_FORMS = {
     const t0 = new Date(e.timestamp);
     const nd = f.date.value ? new Date(f.date.value + 'T' + String(t0.getHours()).padStart(2, '0') + ':' + String(t0.getMinutes()).padStart(2, '0') + ':00') : t0;
     const ch = { category: f.category.value, description: f.description.value.trim(), party: f.party.value.trim(), currency: f.currency.value, amount: amt, timestamp: nd.toISOString() };
+    if (f.pot) ch.pot = f.pot.value;
     if (e.unsynced) {
       if (guardSyncing()) return;
       const q = unsyncedMoney(e.id); const j = S.journal.find((x) => x.id === e.id);
@@ -2001,6 +1961,7 @@ const MONEY_FORMS = {
         if (!r) return;
         if (!r.original) r.original = { Category: r.category, Description: r.description || '', Party: (r.type === 'expense' ? r.paidTo : r.receivedFrom) || '', Currency: r.currency, Amount: r.amount, Timestamp: r.timestamp };
         Object.assign(r, { category: ch.category, description: ch.description, currency: ch.currency, amount: ch.amount, timestamp: ch.timestamp, editedBy: S.session.user.UserID, editedAt: nowISO() });
+        if (ch.pot) { if (ch.pot === 'cash') delete r.pot; else r.pot = ch.pot; }
         if (r.type === 'expense') r.paidTo = ch.party; else r.receivedFrom = ch.party;
         if (q) q.status = 'pending';
       });
@@ -2037,22 +1998,7 @@ const MONEY_FORMS = {
 /* =====================================================================
  * Customers
  * ===================================================================== */
-function viewCustomers() {
-  const q = (S.ui.custListQ || '').toLowerCase();
-  const list = customers().filter((c) => !q || (c.Name + ' ' + c.Phone).toLowerCase().indexOf(q) >= 0);
-  const total = list.reduce((t, c) => t + Math.max(0, c.BalanceUSD), 0);
-  return `<div class="page-head"><h2>${esc(L('customers'))} & credit</h2>
-      ${canAny('CUSTOMER_MANAGE', 'CREDIT_SALE') ? `<button class="btn primary" data-act="new-customer">${icon('plus', 'sm')} New ${esc(lc(L('customer')))}</button>` : ''}</div>
-    <div class="kpis" style="margin-bottom:.8rem"><div class="kpi"><div class="k">Owed to the business</div><div class="v">${fmtUSD(total)}</div><div class="s">${fmtLRD(total * rate())}</div></div>
-      <div class="kpi"><div class="k">Customers</div><div class="v">${list.length}</div></div></div>
-    <div class="searchbox" style="max-width:380px;margin-bottom:.8rem">${icon('search')}<input id="custlist-q" type="text" placeholder="Search name or phone" value="${esc(S.ui.custListQ || '')}" data-input="custlist-q"></div>
-    <div class="card table-wrap" id="cust-table"><table><thead><tr><th>Customer</th><th class="right">Balance</th><th></th></tr></thead><tbody>
-      ${list.map((c) => `<tr><td><b>${esc(c.Name)}</b>${c._pending ? ' <span class="badge warn">not synced</span>' : ''}<div class="muted small">${esc(c.Phone)}${num(c.CreditLimitUSD) ? ' · limit ' + fmtUSD(c.CreditLimitUSD) : ''}</div></td>
-        <td class="right num"><b class="${c.BalanceUSD > 0.004 ? '' : 'muted'}">${fmtUSD(c.BalanceUSD)}</b><div class="muted small">${fmtLRD(c.BalanceUSD * rate())}</div></td>
-        <td class="right">${can('CREDIT_COLLECT') && c.BalanceUSD > 0.004 ? `<button class="btn sm primary" data-act="collect" data-id="${esc(c.CustomerID)}">Receive payment</button>` : ''}
-        ${can('CUSTOMER_MANAGE') ? `<button class="btn sm ghost" data-act="edit-customer" data-id="${esc(c.CustomerID)}">Edit</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">No customers</td></tr>'}
-    </tbody></table></div>`;
-}
+/* viewCustomers(): see v2.2 below */
 
 /* collectModal(): see v2.1.1 below */
 
@@ -2115,22 +2061,7 @@ function periodRange(p) {
   return [new Date(0), tomorrow];
 }
 
-function viewReports() {
-  const periods = [['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'Last 7 days'], ['month', 'This month'], ['all', 'All time']];
-  const stores = (S.snap.stores || []).filter((s) => s.Status === 'ACTIVE');
-  const myStores = S.session.user.StoreIDs === 'ALL' || (S.session.role && S.session.role.Scope === 'ALL_STORES') ? stores.map((s) => s.StoreID) : String(S.session.user.StoreIDs || '').split(',');
-  const opts = [];
-  if (can('REPORTS_ALL')) opts.push(['all', 'All stores']);
-  stores.filter((s) => myStores.indexOf(s.StoreID) >= 0).forEach((s) => opts.push([s.StoreID, s.Code + ' ' + s.Name]));
-  if (S.ui.reportStore === 'mine') S.ui.reportStore = can('REPORTS_ALL') && store().StoreID === 'HQ' ? 'all' : (myStores.indexOf(store().StoreID) >= 0 ? store().StoreID : (opts[0] || [''])[0]);
-  const r = reportCache && reportCache.key === S.ui.reportPeriod + '|' + S.ui.reportStore ? reportCache.report : null;
-  return `<div class="page-head"><div><h2>Reports</h2><div class="sub">Every amount in US dollars, with Liberian dollars underneath</div></div>
-      <select id="rep-store" data-input="rep-store" style="max-width:280px">${opts.map((o) => `<option value="${esc(o[0])}" ${S.ui.reportStore === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select></div>
-    <div class="tabs">${periods.map((p) => `<button class="tab ${S.ui.reportPeriod === p[0] ? 'on' : ''}" data-act="rep-period" data-p="${p[0]}">${p[1]}</button>`).join('')}
-      <button class="tab" data-act="rep-load">${icon('sync', 'sm')} Refresh</button></div>
-    ${r && reportCache.at ? `<div class="ro-banner">${icon('sync', 'sm')} Offline copy saved on this phone ${esc(fmtDate(reportCache.at))} — not live figures.</div>` : ''}
-    <div id="report-body">${r ? reportBody(r) + discountsCard(r) : `<div class="card empty">${S.ui.repLoading ? 'Loading report…' : (S.ui.repError ? esc(S.ui.repError) : 'Tap Refresh to load the report (needs internet).')}</div>`}</div>`;
-}
+/* viewReports(): see v2.2 below */
 
 const PERIOD_LABEL = { today: 'today', yesterday: 'yesterday', week: 'in the last 7 days', month: 'this month', all: 'so far' };
 
@@ -2212,23 +2143,7 @@ function reportBody(r) {
   </div>`;
 }
 
-async function loadReport() {
-  const [from, to] = periodRange(S.ui.reportPeriod);
-  const storeIds = S.ui.reportStore === 'all' ? [] : [S.ui.reportStore];
-  S.ui.repLoading = true; S.ui.repError = ''; render();
-  try {
-    const res = await adminCall('report', { from: from.toISOString(), to: to.toISOString(), storeIds });
-    reportCache = { key: S.ui.reportPeriod + '|' + S.ui.reportStore, report: res.report };
-    saveView('report', res.report, reportCache.key);
-  } catch (e) {
-    const key = S.ui.reportPeriod + '|' + S.ui.reportStore;
-    const saved = S.viewCache && S.viewCache.reports && S.viewCache.reports[key];
-    if (saved) { reportCache = { key, report: saved.report, at: saved.at }; S.ui.repError = ''; }
-    else { S.ui.repError = navigator.onLine && S.session.token ? e.message : 'This report is not saved on this phone. Open it once with internet to keep a copy.'; reportCache = null; }
-  }
-  S.ui.repLoading = false;
-  render();
-}
+/* loadReport(): see v2.2 below */
 
 /* =====================================================================
  * Admin (online)
@@ -2701,7 +2616,7 @@ function storePriceForm(p) {
 
 function adminSettings() {
   const list = S.admin.settings || [];
-  return `${payTypesCard()}<div class="card" style="margin-top:1rem"><form data-form="settings">${list.filter((s) => s.Key !== 'GlobalRate' && s.Key !== 'PaymentTypes' && !/^Feature/.test(s.Key) && s.Key !== 'ManagersCanChangeFeatures').map((s) => {
+  return `${payTypesCard()}${currencyCard()}${taxCard()}<div class="card" style="margin-top:1rem"><form data-form="settings">${list.filter((s) => V22_KEYS.indexOf(s.Key) < 0 && s.Key !== 'GlobalRate' && s.Key !== 'PaymentTypes' && !/^Feature/.test(s.Key) && s.Key !== 'ManagersCanChangeFeatures').map((s) => {
     const dis = bool(s.OwnerOnly) && !isOwner() ? 'disabled' : '';
     let input;
     if (typeof s.Value === 'boolean') input = `<label class="check"><input type="checkbox" name="${esc(s.Key)}" ${s.Value ? 'checked' : ''} ${dis}> ${s.Value ? 'On' : 'Off'}</label>`;
@@ -2720,7 +2635,7 @@ const SETTING_LABELS = {
   ShopsBuyFromSuppliers: 'Shops can buy from suppliers', UpdateCostOnIntake: 'Update cost on each delivery',
   DiscountLimitPct: 'Discount limit (%)', AllowNegativeStock: 'Allow selling at zero stock', LowStockDefault: 'Default low-stock level',
   ReceiptFooterDefault: 'Default receipt footer', ShopURL: 'Online shop address (ShopURL)',
-  BroughtForward: 'Brought forward (monthly cash book)', LabelProducts: 'Word for products', LabelCustomers: 'Word for customers'
+  BroughtForward: 'Brought forward (monthly cash book)', LabelProducts: 'Word for products', LabelCustomers: 'Word for customers', OrderPrefix: 'Online order prefix (e.g. SBF)'
 };
 
 async function loadAdmin() {
@@ -2748,6 +2663,7 @@ function viewSync() {
     <h3 style="margin-top:1.2rem">Appearance</h3>
     <div class="tabs">${[['auto', 'Automatic'], ['light', 'Light'], ['dark', 'Dark']].map((m) => `<button class="tab ${themeMode() === m[0] ? 'on' : ''}" data-act="theme-mode" data-m="${m[0]}">${m[1]}</button>`).join('')}</div>
     <p class="muted small" style="margin-top:-.4rem">Store colour: <span class="store-dot" style="background:${esc(themeColor())}"></span>${esc(themeColor())}${can('STORE_MANAGE') ? ' — change it in Admin → Stores' : ''}</p>
+    ${themeCard()}${speedCard()}
     <h3 style="margin-top:1rem">This device</h3>
     <div class="card small"><div>Device: <b>${esc(S.cfg.deviceName)}</b> (${esc(S.cfg.deviceId)})</div><div>Store: <b>${esc(store().Name)}</b></div>
       <div>Server: <span class="muted">${esc(S.cfg.url)}</span></div><div>App version ${APP_VERSION}</div>
@@ -2947,7 +2863,7 @@ const ACT = {
     if (amtEl && coPaid().remainUSD > 0.005) {
       const m = payTypes().find((x) => x[0] === co.method);
       const amt = num(amtEl.value);
-      const usd = m[2] === 'USD' ? amt : amt / rate();
+      const usd = (m[2] === 'USD' ? amt : amt / rate()) / feeMul(m[0]);
       if (!(amt > 0)) { toast('Enter the amount received', 'bad'); return; }
       if (usd + 0.005 < coPaid().remainUSD) { toast('Not enough — add it as a part payment, then take the rest', 'bad'); return; }
       co.tenders.push({ method: m[0], currency: m[2], amount: amt, reference: $('#co-ref') ? $('#co-ref').value.trim() : '' });
@@ -3045,7 +2961,7 @@ document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const fn = ACT[el.dataset.act];
-  if (fn) { if (el.tagName === 'BUTTON' && el.type !== 'submit') e.preventDefault(); fn(el, e); }
+  if (fn) { if (el.tagName === 'BUTTON' && el.type !== 'submit') e.preventDefault(); const res = fn(el, e); if (res && typeof res.then === 'function' && el.tagName === 'BUTTON') busyBtn(el, res); }
 });
 
 document.addEventListener('input', (e) => {
@@ -3359,7 +3275,10 @@ document.addEventListener('submit', (e) => {
   e.preventDefault();
   const btn = f.querySelector('[type=submit]');
   if (btn) btn.disabled = true;
-  Promise.resolve(FORMS[k](f)).finally(() => { if (btn && document.body.contains(btn)) btn.disabled = false; });
+  const html = btn ? btn.innerHTML : '';
+  let busyOn = false;
+  const bt = btn ? setTimeout(() => { if (document.body.contains(btn)) { busyOn = true; btn.classList.add('is-busy'); btn.innerHTML = '<span class="spin"></span> Saving…'; } }, 150) : 0;
+  Promise.resolve(FORMS[k](f)).finally(() => { clearTimeout(bt); if (btn && document.body.contains(btn)) { btn.disabled = false; if (busyOn) { btn.classList.remove('is-busy'); btn.innerHTML = html; } } });
 });
 
 
@@ -3443,22 +3362,26 @@ function saleDoc(r) {
     return { desc: i.name || (r._names && r._names[k]) || pname(p) || i.productId, qty: i.qty, unit: p.Unit || '', price: i.unitPrice, cur: i.priceCurrency, total: i.unitPrice * i.qty };
   });
   const total = sub - num(r.discountUSD);
+  const grand = grandOf(r, total);
   const paid = (r.payments || []).reduce((s, p) => s + toUSDAt(p.amount, p.currency, rt), 0);
-  const changeUSD = Math.max(0, paid - total);
+  const changeUSD = Math.max(0, paid - grand);
   const cust = r.customerName ? { name: r.customerName, phone: r.customerPhone, email: r.customerEmail }
     : (r.customerId ? (() => { const c = customers().find((x) => x.CustomerID === r.customerId); return c ? { name: c.Name, phone: c.Phone, email: c.Email } : null; })() : null);
   const st = storeById(r.storeId || store().StoreID);
   const totals = [];
   if (num(r.discountUSD)) totals.push(['Discount', '−' + fmtUSD(r.discountUSD)]);
-  totals.push(['TOTAL USD', fmtUSD(total), 'big'], ['TOTAL LRD', fmtLRD(total * rt), 'hl'], ['Rate', '1 USD = ' + rt + ' LRD']);
+  taxFeeLines(r, total).forEach((x) => totals.push(x));
+  totals.push(['TOTAL ' + curName('USD'), fmtUSD(grand), 'big']);
+  if (curTwo()) totals.push(['TOTAL ' + curName('LRD'), fmtLRD(grand * rt), 'hl'], ['Rate', rateText(rt)]);
+  if (taxCfg().on && taxCfg().tin) totals.push(['TIN', taxCfg().tin]);
   const pays = (r.payments || []).map((p) => [payLabel(p.method) + (p.reference ? ' · ref. ' + p.reference : ''), fmtCur(p.amount, p.currency)]);
-  if (r.discountReason && num(r.discountUSD)) totals.splice(totals.length - 3, 0, ['Discount reason', r.discountReason]);
+  if (r.discountReason && num(r.discountUSD)) totals.splice(1, 0, ['Discount reason', r.discountReason]);
   if (changeUSD > 0.004) pays.push(['Change', r.changeCurrency === 'USD' ? fmtUSD(changeUSD) : fmtLRD(changeUSD * rt)]);
   return { kind: 'RECEIPT', no: r.receiptNo, storeId: st.StoreID, date: r.timestamp, filename: 'Receipt-' + r.receiptNo,
     meta: [['Date', fmtDate(r.timestamp)], ['Served by', userName(r.userId)]], to: cust, lines, totals, pays,
     saleId: r.id, stamp: isVoid(r) ? 'VOID' : '', footer: st.ReceiptFooter || setting('DocFooter') || 'Thank you!',
     header: st.ReceiptHeader || '', paperDefault: setting('ReceiptPaper') || '80mm',
-    summary: 'Receipt ' + r.receiptNo + ' — total ' + fmtUSD(total) + ' / ' + fmtLRD(total * rt) };
+    summary: 'Receipt ' + r.receiptNo + ' — total ' + fmtBoth(grand, grand * rt) };
 }
 
 function contractDoc(c, kind) {
@@ -3666,7 +3589,7 @@ function viewReceipts() {
   const found = S.ui.salesFound;
   const rowOf = (r, onServer) => {
     const d = saleDoc(r);
-    const tot = d.totals.find((t) => t[0] === 'TOTAL USD');
+    const tot = d.totals.find((t) => /^TOTAL /.test(t[0]));
     const synced = !S.queue.some((q) => q.rec.id === r.id);
     return `<div class="list-item" data-act="sale-doc" data-id="${esc(r.id)}" style="cursor:pointer">${icon('receipt')}
       <span class="grow"><b>${esc(r.receiptNo)}</b>${isVoid(r) ? ' <span class="badge bad">void</span>' : ''}${!onServer && !synced ? ' <span class="badge warn">not synced</span>' : ''}
@@ -3675,12 +3598,12 @@ function viewReceipts() {
   };
   const today = new Date().toDateString();
   const todays = S.journal.filter((r) => r.type === 'sale' && !isVoid(r) && new Date(r.timestamp).toDateString() === today);
-  const tUSD = todays.reduce((a, r) => { const d = saleDoc(r); const x = d.totals.find((t) => t[0] === 'TOTAL USD'); return a + (x ? num(String(x[1]).replace(/[^\d.-]/g, '')) : 0); }, 0);
+  const tUSD = todays.reduce((a, r) => { const d = saleDoc(r); const x = d.totals.find((t) => /^TOTAL /.test(t[0])); return a + (x ? num(String(x[1]).replace(/[^\d.-]/g, '')) : 0); }, 0);
   return `<div class="page-head"><div><h2>Receipts</h2><div class="sub">Today's sales, reprint, correct a mistake</div></div></div>
     <div class="kpis"><div class="kpi"><div class="k">Sales today (this phone)</div><div class="v">${todays.length}</div></div>
       <div class="kpi"><div class="k">Total today</div><div class="v">${fmtUSD(tUSD)}</div><div class="muted small">${fmtLRD(tUSD * rate())}</div></div></div>
     <div class="row" style="gap:.5rem;margin:.2rem 0 1rem;flex-wrap:wrap">
-      <button class="btn primary" data-act="sales-today">${icon('receipt', 'sm')} Today's sales (all phones)</button>
+      <button class="btn primary" data-act="sales-today">${icon('receipt', 'sm')} Today's sales (all phones)</button>${S.ui.salesAt && S.ui.salesFound ? freshLine(S.ui.salesAt, S.ui.salesLoading) : ''}
       ${canAny('REPORTS_STORE', 'REPORTS_ALL') ? `<button class="btn" data-act="go" data-view="reports">${icon('chart', 'sm')} Today's report (profit, payments)</button>` : ''}</div>
     <div class="card"><h3>Find a receipt</h3>
       <form data-form="sales-search" class="row" style="gap:.5rem;flex-wrap:wrap;align-items:flex-end">
@@ -3709,7 +3632,7 @@ function findSale(id) { return S.journal.find((x) => x.id === id) || (S.ui.sales
 function voidModal() {
   const r = findSale(S.ui.voidId);
   if (!r) return '<div class="empty">Sale not found</div>';
-  const d = saleDoc(r); const tot = d.totals.find((t) => t[0] === 'TOTAL USD');
+  const d = saleDoc(r); const tot = d.totals.find((t) => /^TOTAL /.test(t[0]));
   if (!can('SALE_VOID')) return `<div class="modal-head"><h2>Correct a sale</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
     <p>Only the owner or a manager can correct a finished sale. Ask them to open <b>Receipts</b>, find <b>${esc(r.receiptNo)}</b> and tap <b>Correct / void sale</b>.</p>
     <button class="btn block" data-act="close">OK</button>`;
@@ -3772,12 +3695,7 @@ const CON_TABS = [['Q', 'Quotations', ['DRAFT', 'SENT']], ['I', 'Invoices', ['IN
 const CON_BADGE = { DRAFT: '', SENT: 'brand', DECLINED: 'bad', INVOICED: 'warn', PART_PAID: 'warn', PAID: 'ok', CANCELLED: 'bad' };
 const CON_LABEL = { DRAFT: 'Draft', SENT: 'Quotation sent', DECLINED: 'Declined', INVOICED: 'Invoice — unpaid', PART_PAID: 'Part paid', PAID: 'Paid', CANCELLED: 'Cancelled' };
 
-async function loadContracts() {
-  S.ui.conLoading = true; render();
-  try { S.contracts = (await adminCall('contractList', {})).contracts; }
-  catch (e) { toast(e.message, 'bad'); }
-  S.ui.conLoading = false; render();
-}
+/* loadContracts(): see v2.2 below */
 const conById = (id) => (S.contracts || []).find((c) => c.ContractID === id);
 function putContract(c) { S.contracts = [c].concat((S.contracts || []).filter((x) => x.ContractID !== c.ContractID)); }
 
@@ -3786,7 +3704,7 @@ function viewContracts() {
   if (S.ui.conId && conById(S.ui.conId)) return contractDetail(conById(S.ui.conId));
   if (!S.contracts) {
     if (!S.ui.conLoading && !S.ui.conTried && S.session.token && navigator.onLine) { S.ui.conTried = true; setTimeout(loadContracts, 0); }
-    return `<div class="page-head"><h2>Quotations &amp; invoices</h2></div><div class="card empty">${S.ui.conLoading ? 'Loading…' : (S.session.token ? '<button class="btn primary" data-act="con-load">Load quotations &amp; invoices</button>' : 'Needs internet: log out and log in again while connected.')}</div>`;
+    return `<div class="page-head"><h2>Quotations &amp; invoices ${helpBtn('contracts')}</h2></div><div class="card empty">${S.ui.conLoading ? '<span class="spin"></span> Loading…' : (S.session.token ? '<button class="btn primary" data-act="con-load">Load quotations &amp; invoices</button>' : 'Needs internet: log out and log in again while connected.')}</div>`;
   }
   const tab = CON_TABS.find((t) => t[0] === (S.ui.conTab || 'Q'));
   const q = (S.ui.conQ || '').toLowerCase();
@@ -3795,7 +3713,7 @@ function viewContracts() {
   const owed = all.filter((c) => c.Status === 'INVOICED' || c.Status === 'PART_PAID');
   const sumBy = (arr, k) => { const u = arr.filter((c) => c.Currency === 'USD').reduce((s, c) => s + num(c[k]), 0); const l = arr.filter((c) => c.Currency === 'LRD').reduce((s, c) => s + num(c[k]), 0); return [u ? fmtUSD(u) : '', l ? fmtLRD(l) : ''].filter(Boolean).join(' + ') || fmtUSD(0); };
   return `<div class="page-head"><div><h2>Quotations &amp; invoices</h2><div class="sub">Contract work: quote → invoice with deposit → payments → receipt</div></div>
-      <div class="row" style="gap:.5rem"><button class="btn ghost" data-act="con-load">${icon('sync', 'sm')}</button><button class="btn" data-act="con-new">${icon('plus', 'sm')} New quotation</button><button class="btn primary" data-act="con-new" data-k="invoice">${icon('plus', 'sm')} New invoice</button></div></div>
+      <div class="row" style="gap:.5rem;align-items:center">${freshLine(S.ui.conAt, S.ui.conLoading)}<button class="btn ghost" data-act="con-load">${icon('sync', 'sm')}</button><button class="btn" data-act="con-new">${icon('plus', 'sm')} New quotation</button><button class="btn primary" data-act="con-new" data-k="invoice">${icon('plus', 'sm')} New invoice</button></div></div>
     <div class="kpis" style="margin-bottom:1rem"><div class="kpi"><div class="k">Open quotations</div><div class="v">${all.filter((c) => c.Status === 'DRAFT' || c.Status === 'SENT').length}</div></div>
       <div class="kpi"><div class="k">Customers owe</div><div class="v">${sumBy(owed, 'Balance')}</div></div>
       <div class="kpi"><div class="k">Received (all time)</div><div class="v">${sumBy(all, 'Paid')}</div></div></div>
@@ -3827,7 +3745,7 @@ function contractDetail(c) {
     <div class="row" style="gap:.5rem;flex-wrap:wrap;margin-bottom:1rem">${acts.join('')}</div>
     <div class="rcols" style="margin-top:0">
       <div class="card"><h3>Customer</h3><b>${esc(c.CustomerName)}</b><div class="muted">${[c.CustomerPhone, c.CustomerEmail, c.CustomerAddress].filter(Boolean).map(esc).join('<br>')}</div>
-        ${c.CustomerPhone ? `<a class="btn sm wa" style="margin-top:.6rem" href="${esc(waLink(c.CustomerPhone, 'Hello ' + c.CustomerName + ', '))}" target="_blank" rel="noopener">${icon('chat', 'sm')} WhatsApp</a>` : ''}</div>
+        ${c.CustomerPhone ? `<div class="row" style="gap:.3rem;margin-top:.6rem"><a class="btn sm wa" href="${esc(waLink(c.CustomerPhone, 'Hello ' + c.CustomerName + ', '))}" target="_blank" rel="noopener">${icon('chat', 'sm')} WhatsApp</a>${contactBtns(c.CustomerPhone, c.CustomerName)}</div>` : ''}</div>
       <div class="card"><h3>Money</h3>
         <div class="olines" style="border:0;margin:0;padding:0">
           <div><span>Total</span><b class="num">${fmtCur(c.Total, c.Currency)}</b></div>
@@ -3836,13 +3754,14 @@ function contractDetail(c) {
           <div><span><b>Balance</b></span><b class="num">${fmtCur(c.Balance, c.Currency)}</b></div>
           <div class="muted"><span>${inv ? 'Due' : 'Valid until'}</span><span>${fmtDay(inv ? c.DueDate : c.ValidUntil)}</span></div></div></div>
     </div>
+    ${jobCard(c)}
     <div class="card" style="margin-top:1rem"><h3>Work</h3>
       <div class="olines" style="border:0;margin:0;padding:0">${c.Items.map((l) => `<div><span>${fmtQty(l.qty)}${l.unit ? ' ' + esc(l.unit) : ''} × ${esc(l.desc)} @ ${fmtCur(l.price, c.Currency)}</span><span class="num">${fmtCur(l.total, c.Currency)}</span></div>`).join('')}
       ${num(c.Discount) ? `<div class="muted"><span>Discount</span><span class="num">−${fmtCur(c.Discount, c.Currency)}</span></div>` : ''}</div>
       ${c.Notes ? `<p class="muted" style="white-space:pre-line">${esc(c.Notes)}</p>` : ''}</div>
     <div class="card" style="margin-top:1rem"><h3>Payments</h3>
       ${(c.Payments || []).length ? c.Payments.map((p) => `<div class="list-item ${p.Status === 'VOID' ? 'muted' : ''}">${icon('receipt')}
-        <span class="grow"><b>${esc(p.ReceiptNo)}</b> ${p.Status === 'VOID' ? '<span class="badge bad">void</span>' : ''}<div class="muted small">${fmtDate(p.Timestamp)} · ${escpayLabel(p.Method)}${p.Reference ? ' · ' + esc(p.Reference) : ''}</div></span>
+        <span class="grow"><b>${esc(p.ReceiptNo)}</b> ${p.Status === 'VOID' ? '<span class="badge bad">void</span>' : ''}<div class="muted small">${fmtDate(p.Timestamp)} · ${esc(payLabel(p.Method))}${p.Reference ? ' · ' + esc(p.Reference) : ''}</div></span>
         <b class="num">${fmtCur(p.Amount, p.Currency)}</b>
         <button class="btn sm" data-act="con-receipt" data-id="${esc(p.PaymentID)}">${icon('printer', 'sm')} Receipt</button>
         ${p.Status !== 'VOID' ? `<button class="btn sm ghost" data-act="con-void" data-id="${esc(p.PaymentID)}">Void</button>` : ''}</div>`).join('')
@@ -3860,7 +3779,7 @@ function contractEditor() {
     <form data-form="contract" id="con-form">
       <div class="rcols" style="margin-top:0">
         <div class="card"><h3>Customer</h3>
-          <div class="field"><label>Name</label><input name="customerName" type="text" list="con-custs" required value="${esc(e.customerName)}" data-input="con-cust" autocomplete="off"></div>
+          <div class="field"><label>Name</label><input name="customerName" type="text" required value="${esc(e.customerName)}" data-input="con-cust" autocomplete="off" placeholder="Type a name — matching ${esc(lc(L('customers')))} appear below"><div id="con-cust-sug" class="sug-box"></div>${e.contractId ? '' : contactPickBtns('#con-form')}</div>
           <datalist id="con-custs">${customers().map((c) => `<option value="${esc(c.Name)}">${esc(c.Phone || '')}</option>`).join('')}</datalist>
           <div class="grid2"><div class="field"><label>Phone (WhatsApp)</label><input name="customerPhone" type="tel" value="${esc(e.customerPhone)}"></div>
             <div class="field"><label>E-mail</label><input name="customerEmail" type="email" value="${esc(e.customerEmail)}"></div></div>
@@ -3868,7 +3787,7 @@ function contractEditor() {
         <div class="card"><h3>Job</h3>
           <div class="field"><label>Title</label><input name="title" type="text" required value="${esc(e.title)}" placeholder="e.g. 30 name scarves for St. Peter's choir"></div>
           ${store().StoreID === 'HQ' && !e.contractId ? `<div class="field"><label>Store</label><select name="storeId">${shops.map((s) => `<option value="${esc(s.StoreID)}" ${e.storeId === s.StoreID ? 'selected' : ''}>${esc(s.Name)}</option>`).join('')}</select></div>` : ''}
-          <div class="grid2"><div class="field"><label>Currency</label><select name="currency" data-input="con-recalc"><option ${e.currency === 'USD' ? 'selected' : ''}>USD</option><option ${e.currency === 'LRD' ? 'selected' : ''}>LRD</option></select></div>
+          <div class="grid2"><div class="field"><label>Currency</label><select name="currency" data-input="con-recalc">${curOptions(e.currency)}</select></div>
             ${e.asInvoice ? '<input type="hidden" name="validUntil" value="">' : `<div class="field"><label>Quotation valid until</label><input name="validUntil" type="date" value="${esc(e.validUntil)}"></div>`}</div></div>
       </div>
       <div class="card" style="margin-top:1rem"><h3>Work and prices</h3>
@@ -3877,7 +3796,7 @@ function contractEditor() {
         <div class="conlines">${e.items.map((l, i) => `<div class="conline">
           <div class="field" style="margin:0"><label class="${i ? 'sr' : ''}">Description</label><input name="desc_${i}" type="text" value="${esc(l.desc)}" placeholder="e.g. Knitted name scarf, school colours"></div>
           <div class="field" style="margin:0"><label class="${i ? 'sr' : ''}">Qty (how many)</label><input name="qty_${i}" type="number" step="any" min="0" value="${esc(l.qty)}" data-input="con-recalc"></div>
-          <div class="field" style="margin:0"><label class="${i ? 'sr' : ''}">Unit (counted in)</label><input name="unit_${i}" type="text" list="units" value="${esc(l.unit)}" placeholder="pcs"></div>
+          <div class="field" style="margin:0"><label class="${i ? 'sr' : ''}">Unit (counted in)</label>${conUnitSelect(i, l.unit)}</div>
           <div class="field" style="margin:0"><label class="${i ? 'sr' : ''}">Price for 1 unit</label><input name="price_${i}" type="number" step="any" min="0" value="${esc(l.price)}" data-input="con-recalc"></div>
           <b class="num conl-t">${fmtCur(num(l.qty) * num(l.price), e.currency)}</b>
           <button type="button" class="btn ghost icon sm" data-act="con-line-del" data-i="${i}" aria-label="Remove line">${icon('trash', 'sm')}</button></div>`).join('')}</div>
@@ -3915,7 +3834,7 @@ function payModal() {
     <p class="muted">Balance <b>${fmtCur(c.Balance, c.Currency)}</b>${!num(c.Paid) && num(c.DepositDue) ? ` · deposit asked <b>${fmtCur(c.DepositDue, c.Currency)}</b>` : ''}</p>
     <form data-form="con-pay">
       <div class="field"><label>How did they pay?</label><div class="tabs" style="margin:0">${payTypes().filter((x) => x[5] && x[4] !== 'credit').map((x) => `<button type="button" class="tab ${m === x[0] ? 'on' : ''}" data-act="pay-method" data-m="${x[0]}">${esc(x[1])}</button>`).join('')}</div></div>
-      ${fixed ? '' : `<div class="field"><label>Currency</label><div class="tabs" style="margin:0">${['USD', 'LRD'].map((k) => `<button type="button" class="tab ${cur === k ? 'on' : ''}" data-act="pay-cur" data-c="${k}">${k}</button>`).join('')}</div></div>`}
+      ${fixed ? '' : `<div class="field"><label>Currency</label><div class="tabs" style="margin:0">${curSlots().map((k) => `<button type="button" class="tab ${cur === k ? 'on' : ''}" data-act="pay-cur" data-c="${k}">${esc(curName(k))}</button>`).join('')}</div></div>`}
       <div class="field"><label>Amount (${cur})</label><input name="amount" type="number" step="any" min="0" required value="${cur === 'USD' ? r2(suggest) : Math.round(suggest)}"></div>
       ${cur !== c.Currency ? `<p class="muted small">Counted at today's rate: 1 USD = ${rt} LRD.</p>` : ''}
       ${mt[4] === 'cash' ? '' : '<div class="field"><label>Transaction / reference no.</label><input name="reference" type="text"></div>'}
@@ -4069,15 +3988,7 @@ Object.assign(ACT, {
   }),
   'nav-pick': (el) => { closeModal(); ACT.go(el); }
 });
-function intakeSimple() {
-  return `<div class="modal-head"><h2>Add stock</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
-    <form data-form="intake">
-      <input type="hidden" name="supplierId" value=""><input type="hidden" name="invoiceNo" value="">
-      <div class="field"><label>Cost currency</label><select name="currency"><option>USD</option><option>LRD</option></select></div>
-      <input type="hidden" name="paid" value="0">
-      <label>Items</label>${linesEditor('intake')}
-      <button class="btn primary block" type="submit">Add to stock</button></form>`;
-}
+/* intakeSimple(): see v2.2 below */
 /* =====================================================================
  * v2.1.1 — payment types, business types and units, first-run shop, discounts, credit approval,
  * stock history, Add/Remove stock, full product edit, product categories, cash book, orders
@@ -4180,15 +4091,15 @@ function checkoutModal() {
   const methods = all.filter((x) => x[5] && (x[4] !== 'credit' || (can('CREDIT_SALE') && feature('Credit'))));
   if (!methods.some((x) => x[0] === co.method) && methods.length) co.method = methods[0][0];
   const m = all.find((x) => x[0] === co.method) || methods[0];
-  const remainInCur = m[2] === 'USD' ? Math.max(0, remainUSD) : Math.max(0, remainUSD * rate());
+  const remainInCur = (m[2] === 'USD' ? Math.max(0, remainUSD) : Math.max(0, remainUSD * rate())) * feeMul(m[0]);
   const suggest = m[2] === 'USD' ? r2(remainInCur) : Math.ceil(remainInCur);
   const cust = S.cart.customerId ? customers().find((c) => c.CustomerID === S.cart.customerId) : null;
   const change = -remainUSD;
   const done = remainUSD <= 0.005;
-  const free = t.total <= 0.005;
+  const free = t.due <= 0.005;
   const over = creditOver();
   return `<div class="modal-head"><h2>${free ? 'Free sale' : 'Take payment'}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
-    <div class="due"><div class="usd">${fmtUSD(t.total)}</div><div class="lrd">${fmtLRD(t.totalLRD)} · rate ${rate()}</div></div>
+    ${dueBlock(t)}
     ${free ? `<div class="card flat" style="background:var(--warn-soft);border-color:transparent">${icon('alert', 'sm')} Nothing to pay: the discount covers everything${S.cart.discountReason ? ' (' + esc(S.cart.discountReason) + ')' : ''}. The items leave the stock and the sale is listed under <b>Discounts above limit</b> in Reports.</div>` : ''}
     ${co.tenders.map((x, i) => `<div class="tender"><span>${esc(payLabel(x.method))}${x.reference ? ' · ' + esc(x.reference) : ''}</span>
       <span class="row"><b class="num">${fmtCur(x.amount, x.currency)}</b><button class="btn ghost icon sm" data-act="co-del" data-i="${i}">${icon('x', 'sm')}</button></span></div>`).join('')}
@@ -4202,7 +4113,7 @@ function checkoutModal() {
       ${co.method === 'CREDIT' && cust && num(cust.CreditLimitUSD) > 0 ? `<div class="muted small" style="margin:-.3rem 0 .5rem">${esc(cust.Name)} owes ${fmtUSD(cust.BalanceUSD)} · limit ${fmtUSD(cust.CreditLimitUSD)}</div>` : ''}
       <div class="quick">${m[2] === 'LRD' && co.method === 'LRD_CASH' ? [500, 1000, 2000, 5000].map((v) => `<button class="btn sm" data-act="co-quick" data-v="${v}">+${v}</button>`).join('') : ''}
         ${m[2] === 'USD' && co.method === 'USD_CASH' ? [1, 5, 10, 20, 50, 100].map((v) => `<button class="btn sm" data-act="co-quick" data-v="${v}">$${v}</button>`).join('') : ''}</div>
-      <div class="co-live" id="co-live">${coLive(suggest)}</div>
+      ${feeNote(m, remainUSD)}<div class="co-live" id="co-live">${coLive(suggest)}</div>
       <button class="btn soft block" style="margin-top:.6rem" data-act="co-add">${icon('plus', 'sm')} Add as part payment</button>`}` : ''}
     ${over && done ? `<div class="card flat" style="background:var(--warn-soft);border-color:transparent;margin-top:.6rem">${icon('alert', 'sm')} <b>Over the credit limit.</b> ${esc(over.cust.Name)} will owe ${fmtUSD(over.after)} — limit ${fmtUSD(over.limit)}.
       ${co.approvedBy ? `<div class="ok" style="margin-top:.3rem">${icon('check', 'sm')} Approved by ${esc(userName(co.approvedBy))}</div>` : ' The owner or a manager must approve.'}</div>` : ''}
@@ -4211,8 +4122,8 @@ function checkoutModal() {
       ${!done ? `<div class="line"><b>Still to pay</b><b class="num">${fmtUSD(remainUSD)} · ${fmtLRD(remainUSD * rate())}</b></div>` : free ? '' : `
       <div class="line change"><span>Change</span><span class="num">${co.changeCurrency === 'USD' ? fmtUSD(change) : fmtLRD(change * rate())}</span></div>
       <div class="row"><span class="muted small">Give change in</span>
-        <button class="btn sm ${co.changeCurrency === 'LRD' ? 'primary' : ''}" data-act="co-change" data-c="LRD">LRD</button>
-        <button class="btn sm ${co.changeCurrency === 'USD' ? 'primary' : ''}" data-act="co-change" data-c="USD">USD</button></div>`}
+        ${curTwo() ? `<button class="btn sm ${co.changeCurrency === 'LRD' ? 'primary' : ''}" data-act="co-change" data-c="LRD">${esc(curName('LRD'))}</button>` : ''}
+        <button class="btn sm ${co.changeCurrency === 'USD' || !curTwo() ? 'primary' : ''}" data-act="co-change" data-c="USD">${esc(curName('USD'))}</button></div>`}
     </div>
     <button class="btn accent block big" style="margin-top:1rem" data-act="co-finish" id="co-finish" ${done || (co.method !== 'CREDIT' || cust) ? '' : 'disabled'}>${icon('check')} ${free ? 'Give away free' : over && done && !co.approvedBy ? 'Ask for approval' : 'Complete sale'}</button>`;
 }
@@ -4235,7 +4146,7 @@ function coFinish() {
   if (amtEl && coPaid().remainUSD > 0.005) {
     const m = payTypes().find((x) => x[0] === co.method);
     const amt = num(amtEl.value);
-    const usd = m[2] === 'USD' ? amt : amt / rate();
+    const usd = (m[2] === 'USD' ? amt : amt / rate()) / feeMul(m[0]);
     if (!(amt > 0)) { toast('Enter the amount received', 'bad'); return; }
     if (usd + 0.005 < coPaid().remainUSD) { toast('Not enough — add it as a part payment, then take the rest', 'bad'); return; }
     co.tenders.push({ method: m[0], currency: m[2], amount: amt, reference: $('#co-ref') ? $('#co-ref').value.trim() : '' });
@@ -4401,6 +4312,7 @@ function productForm(p) {
         <div class="field"><label>Selling price</label><input name="sellingPrice" type="number" step="any" inputmode="decimal" required value="${esc(p.SellingPrice || '')}"></div></div>
       ${grp.length ? `<div class="grid2"><div class="field"><label>${esc(word)}</label><input name="colour" type="text" value="${esc(p.Colour || '')}" maxlength="30"></div>
         <div class="field"><label>Size</label><input name="size" type="text" value="${esc(p.Size || '')}" maxlength="30"></div></div>` : ''}
+      <div class="field"><label>Weight of one unit (kg) <span class="muted small">— optional, used to share shipping costs by weight</span></label><input name="weightKg" type="number" step="any" min="0" value="${esc(p.WeightKg || '')}" style="max-width:170px"></div>
       <div class="grid2"><div class="field"><label>Warn me when stock gets down to</label><input name="reorderLevel" type="number" step="any" min="0" value="${esc(p.ReorderLevel || '')}"></div>
         <div class="field"><label>Status</label><select name="status"><option value="ACTIVE" ${p.Status === 'ACTIVE' ? 'selected' : ''}>Active</option><option value="INACTIVE" ${p.Status === 'INACTIVE' ? 'selected' : ''}>Not sold any more</option></select></div></div>
       <details class="np-more" ${num(p.PieceYards) > 0 ? 'open' : ''}><summary>Sold as a full piece too</summary>
@@ -4456,6 +4368,7 @@ async function peSave(f) {
     pieceYards: v('pieceYards') === '' ? '' : num(v('pieceYards')), piecePrice: v('piecePrice') === '' ? '' : num(v('piecePrice')), applyToGroup: !!p.GroupID };
   if (!(body.sellingPrice > 0)) { toast('Enter the selling price', 'bad'); return; }
   if (f.elements.costPrice && v('costPrice') !== '') body.costPrice = num(v('costPrice'));
+  if (f.elements.weightKg) body.weightKg = v('weightKg') === '' ? '' : num(v('weightKg'));
   if (f.elements.colour) { body.colour = v('colour'); body.size = v('size'); }
   if (feature('OnlineShop') && f.elements.description) {
     body.showOnline = ck('showOnline'); body.description = v('description'); body.onlineTag = v('onlineTag');
@@ -4620,6 +4533,7 @@ function firstRunCard() {
       ${alsoSellsBox(bt, '')}
       <div class="grid2"><div class="field"><label>Phone <span class="muted small">(optional)</span></label><input name="phone" type="tel"></div>
         <div class="field"><label>Address <span class="muted small">(optional)</span></label><input name="address" type="text"></div></div>
+      ${firstRunCurrency()}
       <p class="muted small">You can change all of this later in Admin → Stores. Several shops? Add them there after this one.</p>
       <div class="row" style="gap:.5rem;flex-wrap:wrap"><button class="btn ghost" type="button" data-act="fr-skip">Later</button>
         <button class="btn primary grow" type="submit">${icon('check', 'sm')} Create my shop</button></div></form></div>`;
@@ -4635,11 +4549,13 @@ function payTypesCard() {
   const b = L2.filter((t) => t.builtin && t.code !== 'CREDIT');
   const c = L2.filter((t) => !t.builtin);
   return `<div class="card pt-card"><h3>Payment types</h3>
-    <p class="muted small" style="margin-top:-.3rem">What the till offers. Mobile money and bank in US dollars or Liberian dollars, each switched on or off. "On credit" is controlled by Features → Credit.</p>
-    <div class="pt-grid">${b.map((t) => `<label class="check pt-item"><input type="checkbox" data-act="pt-on" data-code="${t.code}" ${t.active ? 'checked' : ''}> ${icon(KIND_ICON[t.kind])} ${esc(t.name)}</label>`).join('')}</div>
+    <p class="muted small" style="margin-top:-.3rem">What the till offers. Mobile money and bank in ${esc(curTwo() ? curName('USD') + ' or ' + curName('LRD') : curName('USD'))}, each switched on or off. "On credit" is controlled by Features → Credit.</p>
+    <div class="pt-grid">${b.filter((t) => curTwo() || t.currency !== 'LRD').map((t) => `<div class="pt-item2"><label class="check pt-item"><input type="checkbox" data-act="pt-on" data-code="${t.code}" ${t.active ? 'checked' : ''}> ${icon(KIND_ICON[t.kind])} ${esc(t.name)}</label>
+      ${t.kind === 'mobile' || t.kind === 'bank' ? `<span class="pt-fee" title="Fee the customer pays (0 for a merchant account)"><input type="number" step="any" min="0" max="20" value="${esc(t.feePct || '')}" placeholder="0" data-input="pt-fee" data-code="${t.code}">% fee</span>` : ''}</div>`).join('')}</div>
+    <p class="muted small" style="margin:.2rem 0 0">Fee %: what the customer pays on top when paying this way (e.g. MoMo withdrawal fee). Use 0 for a merchant account.</p>
     <h4 style="margin:.8rem 0 .3rem">Your own</h4>
     ${c.map((t, i) => `<div class="pt-row"><input type="text" maxlength="30" value="${esc(t.name)}" data-input="pt-name" data-i="${i}" placeholder="e.g. Ecobank POS">
-      <select data-input="pt-cur" data-i="${i}"><option ${t.currency === 'USD' ? 'selected' : ''}>USD</option><option ${t.currency === 'LRD' ? 'selected' : ''}>LRD</option></select>
+      <select data-input="pt-cur" data-i="${i}">${curOptions(t.currency)}</select>
       <select data-input="pt-kind" data-i="${i}">${POT_NAMES.map((k) => `<option value="${k[0]}" ${t.kind === k[0] ? 'selected' : ''}>counts as ${k[1].toLowerCase()}</option>`).join('')}</select>
       <label class="check" style="margin:0"><input type="checkbox" data-act="pt-cust-on" data-i="${i}" ${t.active ? 'checked' : ''}> on</label>
       <button class="btn ghost icon sm" data-act="pt-del" data-i="${i}" title="Remove">${icon('trash', 'sm')}</button></div>`).join('') || '<p class="muted small">None yet — e.g. Ecobank POS, cheque, LBDI transfer.</p>'}
@@ -4745,7 +4661,8 @@ Object.assign(ACT, {
     const custom = S.ui.ptEdit.filter((x) => !x.builtin && String(x.name || '').trim()).map((x) => ({ code: x.code, name: x.name, currency: x.currency, kind: x.kind, active: x.active }));
     el.disabled = true;
     try {
-      const r = await adminCall('savePaymentTypes', { on, custom });
+      const fee = {}; S.ui.ptEdit.forEach((x) => { if (num(x.feePct) > 0) fee[x.code] = num(x.feePct); });
+      const r = await adminCall('savePaymentTypes', { on, custom, fee });
       S.snap.paymentTypes = r.paymentTypes; persist.snap(); S.ui.ptEdit = null;
       toast('Payment types saved — other phones get them at their next sync', 'ok'); render();
     } catch (e) { toast(e.message, 'bad'); el.disabled = false; }
@@ -4797,6 +4714,7 @@ Object.assign(FORMS, {
     if (!body.businessType) { toast('Choose what kind of business it is', 'bad'); return; }
     const b = f.querySelector('[type=submit]'); b.disabled = true; b.textContent = 'Creating…';
     try {
+      if (f.fr_mode) await firstRunSaveCurrency(f);
       const r = await adminCall('firstShop', body);
       S.snap = await api('pull'); await persist.snap();
       S.view = defaultView(); S.admin = null; S.cats = null;
@@ -4839,6 +4757,1208 @@ document.addEventListener('change', (e) => {
 document.addEventListener('input', (e) => {
   const el = e.target; const k = el.dataset && el.dataset.input;
   if (k === 'pt-name') { const c = S.ui.ptEdit.filter((x) => !x.builtin)[+el.dataset.i]; if (c) c.name = el.value; }
+  if (k === 'pt-fee') { const c = S.ui.ptEdit.find((x) => x.code === el.dataset.code); if (c) c.feePct = el.value; }
 });
+
+/* =====================================================================
+ * v2.2 — Home dashboard, themes, speed (saved copies first, busy bar, speed check), currencies (one or two),
+ * tax, payment fees, suppliers and landed cost, customers (call/SMS/WhatsApp, contacts, remove), money in
+ * both currencies, jobs on invoices, profit views, help and glossary
+ * ===================================================================== */
+
+/* ---------- currencies: the owner names them; one or two ---------- */
+function v22() { return (S.snap && S.snap.v22) || { currency: { two: true, main: { code: 'USD', symbol: '$' }, second: { code: 'LRD', symbol: 'L$' } }, tax: { on: false } }; }
+function curInfo() { return v22().currency || { two: true, main: { code: 'USD', symbol: '$' }, second: { code: 'LRD', symbol: 'L$' } }; }
+function curTwo() { return curInfo().two !== false; }
+function curSym(slot) { const c = curInfo(); return slot === 'LRD' ? (c.second && c.second.symbol) || 'L$' : (c.main && c.main.symbol) || '$'; }
+function curName(slot) { const c = curInfo(); return slot === 'LRD' ? (c.second && c.second.code) || 'LRD' : (c.main && c.main.code) || 'USD'; }
+function curSlots() { return curTwo() ? ['USD', 'LRD'] : ['USD']; }
+function curOptions(sel) { return curSlots().map((c) => `<option value="${c}" ${sel === c ? 'selected' : ''}>${esc(curName(c))}</option>`).join(''); }
+/** "1 USD = 192 LRD", in the owner's names */
+function rateText(rt) { return '1 ' + curName('USD') + ' = ' + fmtQty(rt || rate()) + ' ' + curName('LRD'); }
+/** both currencies, or just the main one */
+function fmtBoth(usd, lrd) { return curTwo() ? fmtUSD(usd) + ' · ' + fmtLRD(lrd === undefined ? usd * rate() : lrd) : fmtUSD(usd); }
+
+/* ---------- tax ---------- */
+function taxCfg() { return v22().tax || { on: false }; }
+function taxOf(totalUSD) {
+  const t = taxCfg();
+  if (!t.on || !(num(t.rate) > 0) || !(totalUSD > 0)) return { usd: 0, mode: '' };
+  const usd = r2(t.inclusive !== false ? totalUSD * t.rate / (100 + t.rate) : totalUSD * t.rate / 100);
+  return { usd, mode: t.inclusive !== false ? 'INCL' : 'EXCL' };
+}
+
+/* ---------- payment fees (customer pays, e.g. MoMo withdrawal fee) ---------- */
+function feePct(code) { const t = (S.snap && S.snap.paymentTypes || []).find((x) => x.code === code); return t ? num(t.feePct) : 0; }
+const feeMul = (code) => 1 + feePct(code) / 100;
+
+/* =====================================================================
+ * Speed: busy bar, "Saving…" on buttons, speed check, saved copies shown first
+ * ===================================================================== */
+const QUIET_ACTIONS = { push: 1, pull: 1, ping: 1 };
+S.busyN = 0;
+S.speedLog = (() => { try { return JSON.parse(localStorage.getItem(lsKey('sm-speed')) || '[]'); } catch (e) { return []; } })();
+function busyBar() {
+  let el = document.getElementById('busybar');
+  if (!el) { el = document.createElement('div'); el.id = 'busybar'; el.innerHTML = '<i></i>'; document.body.appendChild(el); }
+  el.classList.toggle('on', S.busyN > 0);
+}
+function busy(d) { S.busyN = Math.max(0, S.busyN + d); try { busyBar(); } catch (e) { /* ignore */ } }
+function logSpeed(action, ms, ok, cached) {
+  S.speedLog.unshift({ a: action, ms: Math.round(ms), ok: !!ok, c: !!cached, at: Date.now() });
+  S.speedLog = S.speedLog.slice(0, 30);
+  try { localStorage.setItem(lsKey('sm-speed'), JSON.stringify(S.speedLog)); } catch (e) { /* ignore */ }
+}
+async function api(action, body = {}, opts = {}) {
+  const quiet = QUIET_ACTIONS[action] && !opts.loud;
+  if (!quiet) busy(1);
+  const t0 = Date.now();
+  try {
+    const r = await apiRaw(action, body, opts);
+    logSpeed(action, Date.now() - t0, true, r && r.cached);
+    return r;
+  } catch (e) { logSpeed(action, Date.now() - t0, false); throw e; }
+  finally { if (!quiet) busy(-1); }
+}
+/** A button whose action talks to the server: show it is working, no second tap. */
+function busyBtn(el, p) {
+  let on = false;
+  const html = el.innerHTML;
+  const t = setTimeout(() => { if (!document.body.contains(el)) return; on = true; el.disabled = true; el.classList.add('is-busy'); el.innerHTML = '<span class="spin"></span>' + (el.dataset.busy || html); }, 150);
+  Promise.resolve(p).finally(() => { clearTimeout(t); if (on && document.body.contains(el)) { el.disabled = false; el.classList.remove('is-busy'); el.innerHTML = html; } });
+}
+const SPEED_NAMES = { report: 'Reports', dashboard: 'Home', contractList: 'Quotes & invoices', salesList: 'Receipts (all phones)', moneyList: 'Money', adminData: 'Admin',
+  login: 'Log in', stockValue: 'Stock value', profitView: 'Profit views', supplierData: 'Suppliers', push: 'Send records', pull: 'Get updates' };
+function speedCard() {
+  const L2 = S.speedLog || [];
+  if (!L2.length) return '';
+  const avg = (a) => { const x = L2.filter((s) => s.a === a && s.ok); return x.length ? x.reduce((t, s) => t + s.ms, 0) / x.length : 0; };
+  const acts = Array.from(new Set(L2.map((s) => s.a)));
+  return `<div class="card" style="margin-top:1rem"><h3>Speed check</h3>
+    <p class="muted small" style="margin-top:-.3rem">How long the server took for the last ${L2.length} requests on this phone. Send a screenshot of this when something feels slow.</p>
+    <div class="ministats">${acts.slice(0, 8).map((a) => `<div><div class="k">${esc(SPEED_NAMES[a] || a)}</div><div class="v">${(avg(a) / 1000).toFixed(1)} s</div><div class="s">average</div></div>`).join('')}</div>
+    <details style="margin-top:.6rem"><summary class="small">Each request</summary><div class="h-list">${L2.map((s) => `<div class="h-row"><span class="muted small">${new Date(s.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</span>
+      <span>${esc(SPEED_NAMES[s.a] || s.a)}${s.c ? ' <span class="badge ok">quick copy</span>' : ''}${s.ok ? '' : ' <span class="badge bad">failed</span>'}</span><b class="h-q">${(s.ms / 1000).toFixed(1)} s</b></div>`).join('')}</div></details>
+    <button class="btn sm ghost" style="margin-top:.5rem" data-act="speed-clear">Clear</button></div>`;
+}
+
+/* ---------- saved copies (per person, on this phone) ---------- */
+const vcKey = () => 'vc:' + (S.session && S.session.user ? S.session.user.UserID : '');
+S.vc = null;
+async function vcLoad() { S.vc = (await KV.get(vcKey())) || {}; return S.vc; }
+function vcGet(k) { return S.vc && S.vc[k]; }
+async function vcPut(k, data) {
+  if (!S.session || !S.session.user) return;
+  if (!S.vc) await vcLoad();
+  S.vc[k] = { at: nowISO(), data };
+  const ks = Object.keys(S.vc).sort((a, b) => (S.vc[a].at < S.vc[b].at ? 1 : -1));
+  ks.slice(24).forEach((x) => delete S.vc[x]);
+  try { await KV.set(vcKey(), S.vc); } catch (e) { /* ignore */ }
+}
+/** "Updated 10:42" or "Saved copy from 3 Dec, updating…" */
+function freshLine(at, loading) {
+  if (!at) return loading ? `<span class="muted small"><span class="spin"></span> Loading…</span>` : '';
+  const d = new Date(at);
+  const same = d.toDateString() === new Date().toDateString();
+  const when = same ? d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : fmtDate(d);
+  return `<span class="muted small">${loading ? '<span class="spin"></span> Updating… · ' : ''}${same ? 'Updated ' : 'Saved copy from '}${esc(when)}</span>`;
+}
+
+/* ---------- Reports: show the saved copy at once, refresh in the background ---------- */
+async function loadReport(fresh) {
+  const [from, to] = periodRange(S.ui.reportPeriod);
+  const storeIds = S.ui.reportStore === 'all' ? [] : [S.ui.reportStore];
+  const key = S.ui.reportPeriod + '|' + S.ui.reportStore;
+  const saved = S.viewCache && S.viewCache.reports && S.viewCache.reports[key];
+  if (saved && (!reportCache || reportCache.key !== key)) reportCache = { key, report: saved.report, at: saved.at, stale: true };
+  S.ui.repLoading = true; S.ui.repError = ''; render();
+  try {
+    const res = await adminCall('report', { from: from.toISOString(), to: to.toISOString(), storeIds, fresh: fresh === true || undefined });
+    if (key === S.ui.reportPeriod + '|' + S.ui.reportStore) reportCache = { key, report: res.report, at: nowISO(), live: true };
+    saveView('report', res.report, key);
+  } catch (e) {
+    if (!reportCache || reportCache.key !== key) { S.ui.repError = navigator.onLine && S.session.token ? e.message : 'This report is not saved on this phone. Open it once with internet to keep a copy.'; reportCache = null; }
+    else if (!navigator.onLine || !S.session.token) reportCache.offline = true;
+  }
+  S.ui.repLoading = false;
+  render();
+}
+
+/* =====================================================================
+ * Home dashboard
+ * ===================================================================== */
+const HOME_PERIODS = [['today', 'Today'], ['yesterday', 'Yesterday'], ['7d', '7 days'], ['month', 'This month'], ['lastmonth', 'Last month'], ['year', 'This year']];
+function homeRange(p, day) {
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+  const DAY = 864e5;
+  if (p === 'day' && day) { const d = new Date(day + 'T00:00:00'); return [d, new Date(d.getTime() + DAY), new Date(d.getTime() - DAY), d]; }
+  if (p === 'yesterday') return [new Date(d0 - DAY), d0, new Date(d0 - 2 * DAY), new Date(d0 - DAY)];
+  if (p === '7d') return [new Date(d0 - 6 * DAY), new Date(+d0 + DAY), new Date(d0 - 13 * DAY), new Date(d0 - 6 * DAY)];
+  if (p === 'month') { const a = new Date(d0.getFullYear(), d0.getMonth(), 1); const pa = new Date(d0.getFullYear(), d0.getMonth() - 1, 1); return [a, new Date(+d0 + DAY), pa, new Date(pa.getFullYear(), pa.getMonth(), Math.min(d0.getDate(), new Date(d0.getFullYear(), d0.getMonth(), 0).getDate()) + 1)]; }
+  if (p === 'lastmonth') { const a = new Date(d0.getFullYear(), d0.getMonth() - 1, 1); const b = new Date(d0.getFullYear(), d0.getMonth(), 1); return [a, b, new Date(d0.getFullYear(), d0.getMonth() - 2, 1), a]; }
+  if (p === 'year') { const a = new Date(d0.getFullYear(), 0, 1); return [a, new Date(+d0 + DAY), new Date(d0.getFullYear() - 1, 0, 1), new Date(d0.getFullYear() - 1, d0.getMonth(), d0.getDate() + 1)]; }
+  return [d0, new Date(+d0 + DAY), new Date(d0 - DAY), d0];
+}
+const HOME_PREV = { today: 'yesterday', yesterday: 'the day before', '7d': 'the 7 days before', month: 'last month, same days', lastmonth: 'the month before', year: 'last year, same days', day: 'the day before' };
+function homeStores() {
+  const stores = (S.snap.stores || []).filter((s) => s.Status === 'ACTIVE' && s.StoreID !== 'HQ' && s.Type !== 'HQ');
+  const all = S.session.user.StoreIDs === 'ALL' || (S.session.role && S.session.role.Scope === 'ALL_STORES');
+  const mine = all ? stores : stores.filter((s) => String(S.session.user.StoreIDs || '').split(',').indexOf(s.StoreID) >= 0);
+  return mine;
+}
+function homeKey() { return 'home|' + (S.ui.homeP || 'today') + '|' + (S.ui.homeDay || '') + '|' + (S.ui.homeStore || ''); }
+function homeStoreIds() {
+  const st = S.ui.homeStore;
+  if (st && st !== 'all') return [st];
+  if (!can('REPORTS_ALL')) { const here = store().StoreID; return here !== 'HQ' ? [here] : homeStores().slice(0, 1).map((s) => s.StoreID); }
+  return [];
+}
+async function loadHome(fresh) {
+  const key = homeKey();
+  if (!S.vc) await vcLoad();
+  const saved = vcGet(key);
+  if (saved && (!S.home || S.home.key !== key)) S.home = { key, data: saved.data, at: saved.at };
+  if (!navigator.onLine || !S.session.token) { S.ui.homeLoading = false; render(); return; }
+  S.ui.homeLoading = true; S.ui.homeErr = ''; render();
+  const [from, to, pf, pt] = homeRange(S.ui.homeP || 'today', S.ui.homeDay);
+  try {
+    const d = await adminCall('dashboard', { from: from.toISOString(), to: to.toISOString(), prevFrom: pf.toISOString(), prevTo: pt.toISOString(), storeIds: homeStoreIds(), fresh: fresh === true || undefined });
+    if (key === homeKey()) S.home = { key, data: d, at: nowISO() };
+    vcPut(key, d);
+  } catch (e) { if (!S.home || S.home.key !== key) S.ui.homeErr = e.message; }
+  S.ui.homeLoading = false; render();
+}
+function delta(cur, prev, goodUp) {
+  cur = num(cur); prev = num(prev);
+  if (!prev && !cur) return '<span class="dl flat">—</span>';
+  if (!prev) return '<span class="dl up">new</span>';
+  const pct = (cur - prev) / Math.abs(prev) * 100;
+  const up = pct >= 0;
+  const good = goodUp === false ? !up : up;
+  return `<span class="dl ${Math.abs(pct) < 0.5 ? 'flat' : good ? 'up' : 'down'}">${up ? '▲' : '▼'} ${Math.abs(pct) >= 100 ? Math.round(Math.abs(pct)) : Math.abs(pct).toFixed(1)}%</span>`;
+}
+function kpiCard(k, v, sub, d, help, cls) {
+  return `<div class="hk ${cls || ''}"><div class="hk-t"><span>${k}</span>${help ? `<button class="qm" data-act="qm" data-t="${esc(help)}" aria-label="What is this?">?</button>` : ''}</div>
+    <div class="hk-v">${v}</div><div class="hk-s">${d || ''}${sub ? ' <span class="muted">' + sub + '</span>' : ''}</div></div>`;
+}
+function shortMoney(n) { n = num(n); const a = Math.abs(n); return (n < 0 ? '−' : '') + curSym('USD') + (a >= 1e6 ? (a / 1e6).toFixed(1) + 'M' : a >= 1e4 ? (a / 1e3).toFixed(1) + 'k' : a >= 1000 ? (a / 1e3).toFixed(2) + 'k' : Math.round(a)); }
+/** Sales trend: area line for this period, dashed line for the one before */
+function trendSvg(daily, monthly) {
+  const W = 640, H = 190, pl = 44, pr = 10, pt = 14, pb = 26;
+  if (!daily.length) return '<div class="empty">No data</div>';
+  const vals = daily.map((d) => num(d.salesUSD)), prev = daily.map((d) => num(d.prevSalesUSD));
+  const max = Math.max(1, ...vals, ...prev);
+  const n = daily.length;
+  const x = (i) => n === 1 ? (pl + W - pr) / 2 : pl + i * (W - pl - pr) / (n - 1);
+  const y = (v) => pt + (H - pt - pb) * (1 - v / max);
+  const line = (arr) => arr.map((v, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1)).join(' ');
+  const area = line(vals) + ` L${x(n - 1).toFixed(1)} ${H - pb} L${x(0).toFixed(1)} ${H - pb} Z`;
+  const ticks = [0, 0.5, 1].map((t) => `<line x1="${pl}" x2="${W - pr}" y1="${y(max * t)}" y2="${y(max * t)}" class="gl"/><text x="${pl - 6}" y="${y(max * t) + 4}" text-anchor="end" class="tl">${shortMoney(max * t)}</text>`).join('');
+  const step = Math.max(1, Math.ceil(n / 7));
+  const lbl = daily.map((d, i) => {
+    if (i % step && i !== n - 1) return '';
+    const t = monthly ? new Date(d.label + '-15').toLocaleDateString('en-GB', { month: 'short' }) : new Date(d.label + 'T12:00:00').toLocaleDateString('en-GB', n > 8 ? { day: 'numeric', month: 'short' } : { weekday: 'short' });
+    return `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" class="tl">${t}</text>`;
+  }).join('');
+  const dots = vals.map((v, i) => `<circle cx="${x(i)}" cy="${y(v)}" r="${n > 20 ? 2 : 3.5}" class="dot"><title>${esc(d2label(daily[i], monthly))}: ${fmtUSD(v)} · ${daily[i].count} sales${prev[i] ? ' (before: ' + fmtUSD(prev[i]) + ')' : ''}</title></circle>`).join('');
+  return `<svg class="trend" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Sales trend">${ticks}
+    ${prev.some((v) => v > 0) ? `<path d="${line(prev)}" class="prev"/>` : ''}<path d="${area}" class="area"/><path d="${line(vals)}" class="cur"/>${dots}${lbl}</svg>`;
+}
+function d2label(d, monthly) { return monthly ? new Date(d.label + '-15').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }) : new Date(d.label + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
+/** Donut for cash / mobile money / bank */
+function donutSvg(parts) {
+  const total = parts.reduce((a, p) => a + p[1], 0);
+  if (!(total > 0)) return '<div class="empty small">No money in yet</div>';
+  let a0 = -Math.PI / 2;
+  const R = 52, r = 32, cx = 60, cy = 60;
+  const segs = parts.filter((p) => p[1] > 0).map((p) => {
+    const a1 = a0 + p[1] / total * Math.PI * 2 - 0.0001;
+    const big = a1 - a0 > Math.PI ? 1 : 0;
+    const P = (ang, rad) => (cx + rad * Math.cos(ang)).toFixed(2) + ' ' + (cy + rad * Math.sin(ang)).toFixed(2);
+    const d = `M${P(a0, R)} A${R} ${R} 0 ${big} 1 ${P(a1, R)} L${P(a1, r)} A${r} ${r} 0 ${big} 0 ${P(a0, r)} Z`;
+    a0 = a1 + 0.0001;
+    return `<path d="${d}" style="fill:${p[2]}"><title>${esc(p[0])}: ${fmtUSD(p[1])}</title></path>`;
+  }).join('');
+  return `<svg class="donut" viewBox="0 0 120 120" role="img" aria-label="Money in by kind">${segs}</svg>`;
+}
+const POT_COLORS = { cash: 'var(--brand)', mobile: '#F59E0B', bank: '#6366F1' };
+
+function viewHome() {
+  const key = homeKey();
+  if ((!S.home || S.home.key !== key) && !S.ui.homeLoading) setTimeout(() => loadHome(), 0);
+  const h = S.home && S.home.key === key ? S.home : null;
+  const d = h && h.data;
+  const p = S.ui.homeP || 'today';
+  const stores = homeStores();
+  const first = (S.session.user.FullName || '').split(' ')[0];
+  const hr = new Date().getHours();
+  const hello = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  const pend = S.queue.filter((q) => q.status === 'pending' || q.status === 'failed').length;
+  const head = `<div class="page-head home-head"><div class="grow"><h2>${hello}, ${esc(first)}</h2><div class="sub">${esc(setting('BusinessName') || '')} · ${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</div></div>
+      <div class="row" style="gap:.4rem;flex-wrap:wrap">${can('REPORTS_ALL') && stores.length > 1 ? `<select data-input="home-store" style="max-width:220px"><option value="all">All shops</option>${stores.map((s) => `<option value="${esc(s.StoreID)}" ${S.ui.homeStore === s.StoreID ? 'selected' : ''}>${esc(s.Name)}</option>`).join('')}</select>` : ''}
+        <button class="btn ghost" data-act="home-reload" title="Refresh">${icon('sync', 'sm')}</button></div></div>
+    <div class="home-bar"><div class="seg">${HOME_PERIODS.map((x) => `<button class="${p === x[0] ? 'on' : ''}" data-act="home-p" data-p="${x[0]}">${x[1]}</button>`).join('')}
+      <label class="${p === 'day' ? 'on' : ''} dayp">${icon('history', 'sm')}<input type="date" data-input="home-day" value="${esc(S.ui.homeDay || '')}" max="${new Date().toISOString().slice(0, 10)}" aria-label="Open any day"></label></div>
+      <div>${freshLine(h && h.at, S.ui.homeLoading)}</div></div>`;
+  const quick = `<div class="quick-acts">${store().Type === 'SHOP' && can('POS_SELL') ? `<button class="qa" data-act="go" data-view="pos">${icon('cart')}<span>New sale</span></button>` : ''}
+      ${feature('Money') && can('EXPENSE_RECORD') && store().Type !== 'HQ' ? `<button class="qa" data-act="home-expense">${icon('cash')}<span>Add expense</span></button>` : ''}
+      ${feature('Contracts') && can('CONTRACT_MANAGE') ? `<button class="qa" data-act="home-invoice">${icon('file')}<span>New invoice</span></button>` : ''}
+      ${can('STOCK_INTAKE') && store().Type !== 'HQ' ? `<button class="qa" data-act="intake">${icon('truck')}<span>Receive stock</span></button>` : ''}
+      ${canAny('REPORTS_STORE', 'REPORTS_ALL') ? `<button class="qa" data-act="go" data-view="reports">${icon('chart')}<span>Reports</span></button>` : ''}</div>`;
+  if (!d) {
+    return head + `<div class="card empty">${S.ui.homeLoading ? '<span class="spin"></span> Loading your figures…' : S.ui.homeErr ? esc(S.ui.homeErr) : navigator.onLine ? 'Tap refresh to load.' : 'Connect to the internet once to see the dashboard. Selling still works offline.'}</div>`;
+  }
+  const c = d.cur, pv = d.prev;
+  const showProfit = !d.noProfit && c.netProfitUSD !== undefined;
+  const prevName = HOME_PREV[p] || 'before';
+  const owed = d.owed || {};
+  const att = d.attention || {};
+  const pots = d.pots || {};
+  const kpis = [
+    kpiCard('Sales', fmtUSD(c.salesUSD), c.salesCount + ' sale' + (c.salesCount === 1 ? '' : 's'), delta(c.salesUSD, pv.salesUSD), 'Everything sold in this period, after discounts. The arrow compares with ' + prevName + '.', 'brand'),
+    showProfit ? kpiCard('Profit', fmtUSD(c.netProfitUSD), 'after costs & expenses', delta(c.netProfitUSD, pv.netProfitUSD), 'Sales minus the cost of the goods sold, minus expenses, plus other income' + (taxCfg().on ? ', minus tax included in prices' : '') + '. Loans and owner money are left out.', c.netProfitUSD >= 0 ? 'good' : 'bad') : '',
+    kpiCard('Expenses', fmtUSD(c.expensesUSD), '', delta(c.expensesUSD, pv.expensesUSD, false), 'Rent, fuel, salaries and other running costs recorded in Money. A rise shows red.'),
+    kpiCard('Money in', fmtUSD(c.takenUSD), curTwo() ? fmtUSD(c.takenMain) + ' + ' + fmtLRD(c.takenSecond) : '', delta(c.takenUSD, pv.takenUSD), 'Cash, mobile money and bank actually received from sales and credit repayments, after change. Credit sales are not money yet.'),
+    kpiCard('Average sale', fmtUSD(c.avgSaleUSD), '', delta(c.avgSaleUSD, pv.avgSaleUSD), 'Sales divided by the number of sales.'),
+    kpiCard('Customers owe', fmtUSD(owed.customersUSD), owed.invoices ? owed.invoices + ' unpaid invoice' + (owed.invoices === 1 ? '' : 's') : '', '', 'Credit sales not yet paid back (all time). Unpaid invoices are listed below.')
+  ].filter(Boolean).join('');
+  const maxCat = Math.max(1, ...(d.byCategory || []).map((x) => x.salesUSD));
+  const potParts = [['Cash', pots.cash || 0, POT_COLORS.cash], ['Mobile money', pots.mobile || 0, POT_COLORS.mobile], ['Bank', pots.bank || 0, POT_COLORS.bank]];
+  const potTotal = potParts.reduce((a, x) => a + x[1], 0);
+  const credit = (d.byPayment || []).filter((x) => x.kind === 'credit').reduce((a, x) => a + x.amountUSD, 0);
+  const lowList = (att.low || []);
+  const attention = [
+    att.orders ? `<button class="att" data-act="go" data-view="orders">${icon('bag')}<span><b>${att.orders}</b> online order${att.orders === 1 ? '' : 's'} waiting</span>${icon('arrow', 'sm')}</button>` : '',
+    att.lowStock ? `<button class="att" data-act="go" data-view="stock">${icon('box')}<span><b>${att.lowStock}</b> item${att.lowStock === 1 ? '' : 's'} running low${lowList.length ? ' — ' + lowList.slice(0, 3).map((x) => esc(x.product)).join(', ') : ''}</span>${icon('arrow', 'sm')}</button>` : '',
+    owed.overdue ? `<button class="att" data-act="go" data-view="contracts">${icon('file')}<span><b>${owed.overdue}</b> invoice${owed.overdue === 1 ? ' is' : 's are'} past the due date</span>${icon('arrow', 'sm')}</button>` : '',
+    pend ? `<button class="att" data-act="go" data-view="sync">${icon('sync')}<span><b>${pend}</b> record${pend === 1 ? '' : 's'} on this phone not synced yet</span>${icon('arrow', 'sm')}</button>` : ''
+  ].filter(Boolean).join('');
+  const rec = d.records || {};
+  return head + `
+    <div class="hk-grid">${kpis}</div>${quick}
+    <div class="home-grid">
+      ${(d.daily || []).length > 1 ? `<div class="card hc-wide"><div class="hc-h"><h3>Sales trend</h3><span class="legend"><i class="lg-cur"></i>This period <i class="lg-prev"></i>${esc(prevName)}</span></div>${trendSvg(d.daily || [], d.monthly)}</div>` : ''}
+      <div class="card"><div class="hc-h"><h3>Money in by kind</h3><button class="qm" data-act="qm" data-t="Where the money from sales went: cash drawer, mobile money (MoMo, Orange) or bank. Credit is not money yet.">?</button></div>
+        <div class="donut-wrap">${donutSvg(potParts)}<div class="donut-legend">${potParts.map((x) => `<div><i style="background:${x[2]}"></i><span>${x[0]}</span><b class="num">${fmtUSD(x[1])}</b><span class="muted small">${potTotal ? Math.round(x[1] / potTotal * 100) : 0}%</span></div>`).join('')}
+          ${credit ? `<div><i style="background:var(--line-strong)"></i><span>On credit</span><b class="num">${fmtUSD(credit)}</b><span></span></div>` : ''}</div></div>
+        ${num(c.feesUSD) ? `<p class="muted small" style="margin:.4rem 0 0">Payment fees paid by customers: ${fmtUSD(c.feesUSD)}</p>` : ''}${num(c.taxUSD) ? `<p class="muted small" style="margin:.2rem 0 0">${esc(taxCfg().name || 'Tax')} collected: ${fmtUSD(c.taxUSD)}</p>` : ''}</div>
+      <div class="card"><div class="hc-h"><h3>Sales by category</h3>${showProfit ? '<span class="muted small">profit</span>' : ''}</div>
+        ${(d.byCategory || []).length ? d.byCategory.slice(0, 7).map((x) => `<div class="hbar"><div class="hbar-t"><span>${esc(x.name)}</span><b class="num">${fmtUSD(x.salesUSD)}</b>${showProfit ? `<span class="num muted small">${fmtUSD(x.profitUSD)}</span>` : ''}</div>
+          <div class="m-track"><i style="width:${Math.max(3, x.salesUSD / maxCat * 100).toFixed(1)}%"></i></div></div>`).join('') : '<div class="empty small">No sales in this period</div>'}</div>
+      ${(d.byStore || []).filter((x) => x.count || ((S.snap.stores || []).find((s) => s.StoreID === x.storeId) || {}).Type === 'SHOP').length > 1 ? `<div class="card"><h3>Shops</h3><div class="tiles">${d.byStore.filter((x) => x.count || ((S.snap.stores || []).find((s) => s.StoreID === x.storeId) || {}).Type === 'SHOP').map((x) => { const st = (S.snap.stores || []).find((s) => s.StoreID === x.storeId) || {};
+        return `<div class="tile" style="--tc:${esc(st.Color || themeColor())}"><b>${esc(st.Name || x.storeId)}</b><span class="num">${fmtUSD(x.salesUSD)}</span><span class="muted small">${x.count} sales${showProfit ? ' · profit ' + fmtUSD(x.profitUSD) : ''}</span></div>`; }).join('')}</div></div>` : ''}
+      <div class="card"><h3>Best sellers</h3>${(d.top || []).length ? d.top.map((x, i) => `<div class="list-item"><span class="rank">${i + 1}</span><span class="grow"><b>${esc(x.name)}</b><div class="muted small">${fmtQty(x.qty)} sold${x.profitUSD !== undefined ? ' · profit ' + fmtUSD(x.profitUSD) : ''}</div></span><b class="num">${fmtUSD(x.revenueUSD)}</b></div>`).join('') : '<div class="empty small">No sales in this period</div>'}</div>
+      <div class="card"><h3>Owed</h3>
+        <div class="owed"><button data-act="go" data-view="customers"><span>${esc(L('customers'))} owe you</span><b class="num">${fmtUSD(owed.customersUSD)}</b></button>
+          ${feature('Contracts') ? `<button data-act="go" data-view="contracts"><span>Unpaid invoices${owed.invoices ? ' (' + owed.invoices + ')' : ''}</span><b class="num">${[owed.invoicesUSD ? fmtUSD(owed.invoicesUSD) : '', owed.invoicesLRD ? fmtLRD(owed.invoicesLRD) : ''].filter(Boolean).join(' + ') || fmtUSD(0)}</b></button>` : ''}
+          <button data-act="go" data-view="suppliers"><span>You owe suppliers</span><b class="num">${fmtUSD(owed.suppliersUSD)}</b></button>
+          ${showProfit && d.stockValueUSD !== undefined ? `<div><span>Stock on the shelves (cost)</span><b class="num">${fmtUSD(d.stockValueUSD)}</b></div>` : ''}</div></div>
+      <div class="card"><h3>Needs attention</h3>${attention || `<div class="empty small">${icon('check')}Nothing waiting. Well done.</div>`}</div>
+      <div class="card safe"><div class="safe-ic">${icon('shield')}</div><div><h3>Your records are safe</h3>
+        <p>${rec.sales ? `<b>${Number(rec.sales).toLocaleString('en-US')}</b> sales are kept on the server${rec.first ? ' since <b>' + fmtDay(rec.first) + '</b>' : ''}.` : 'Every sale, expense and payment is kept on the server.'} Earlier days never disappear — pick any day to see it again.</p>
+        <div class="row" style="gap:.5rem;flex-wrap:wrap"><input type="date" data-input="home-day" value="${esc(S.ui.homeDay || '')}" max="${new Date().toISOString().slice(0, 10)}" style="max-width:180px">
+          ${S.ui.homeDay ? `<button class="btn sm" data-act="day-receipts">${icon('receipt', 'sm')} Receipts of ${esc(fmtDay(S.ui.homeDay))}</button>` : ''}
+          <span class="muted small">Last sync: ${S.lastSync ? esc(fmtDate(S.lastSync)) : 'not yet'}</span></div></div></div>
+    </div>`;
+}
+
+/* =====================================================================
+ * Themes: the shop colour stays the default; each phone can pick its own colour and look
+ * ===================================================================== */
+const ACCENTS = [['', 'Shop colour'], ['#6D5DFC', 'Lavender'], ['#4F46E5', 'Indigo'], ['#2563EB', 'Blue'], ['#0F766E', 'Teal'], ['#16A34A', 'Green'], ['#EA580C', 'Orange'], ['#E11D48', 'Rose'], ['#111827', 'Charcoal']];
+const LOOKS = [['classic', 'Classic', 'Clean and compact (as before)'], ['soft', 'Soft', 'Rounder cards, light tint, more space']];
+function myAccent() { try { return localStorage.getItem(lsKey('sm-accent')) || ''; } catch (e) { return ''; } }
+function myLook() { try { return localStorage.getItem(lsKey('sm-look')) || 'classic'; } catch (e) { return 'classic'; } }
+function themeColor() { return myAccent() || (S.snap && store().Color) || setting('ThemeColor') || BRAND.color; }
+function themeCard() {
+  const a = myAccent(), lk = myLook();
+  return `<div class="card theme-card"><h3>Colour</h3>
+    <div class="acc-grid">${ACCENTS.map((x) => `<button class="acc ${a === x[0] ? 'on' : ''}" data-act="set-accent" data-c="${x[0]}" title="${esc(x[1])}"><i style="background:${x[0] || ((S.snap && store().Color) || setting('ThemeColor') || BRAND.color)}"></i><span>${esc(x[1])}</span></button>`).join('')}</div>
+    <h3 style="margin-top:1rem">Look</h3>
+    <div class="look-grid">${LOOKS.map((x) => `<button class="look ${lk === x[0] ? 'on' : ''}" data-act="set-look" data-l="${x[0]}"><b>${x[1]}</b><span class="muted small">${x[2]}</span></button>`).join('')}</div>
+    <p class="muted small" style="margin:.6rem 0 0">Only this phone changes. The shop colour for everyone is set in Admin → Stores.</p></div>`;
+}
+
+/* =====================================================================
+ * Customers: call, SMS, WhatsApp; pick from phone contacts; phone numbers keep foreign codes; remove
+ * ===================================================================== */
+function homeCode() { return String(setting('HomeCountryCode') || '+231').replace(/[^\d+]/g, '') || '+231'; }
+/** Phone rules: + stays; 00 → +; Liberian local 0xx → +231xx; 231… → +231…; anything else is left as typed. */
+function normPhone(v) {
+  let s = String(v || '').trim();
+  if (!s) return '';
+  const plus = s[0] === '+';
+  const digits = s.replace(/\D/g, '');
+  if (!digits) return s;
+  if (plus) return '+' + digits;
+  if (digits.slice(0, 2) === '00') return '+' + digits.slice(2);
+  const cc = homeCode().replace('+', '');
+  if (digits.indexOf(cc) === 0 && digits.length >= cc.length + 7) return '+' + digits;
+  if (digits[0] === '0' && digits.length >= 8 && digits.length <= 11) return '+' + cc + digits.slice(1);
+  return s;
+}
+/** Is the number clear (has a country code)? */
+const phoneClear = (p) => /^\+\d{8,15}$/.test(String(p || ''));
+function telDigits(p) { const n = normPhone(p); return n[0] === '+' ? n : n.replace(/[^\d+]/g, ''); }
+function contactBtns(phone, name) {
+  if (!phone) return '';
+  const t = telDigits(phone);
+  const wa = t.replace(/\D/g, '');
+  return `<span class="cbtns"><a class="btn sm ghost icon" href="tel:${esc(t)}" title="Call ${esc(name || '')}" aria-label="Call">${icon('phone', 'sm')}</a>
+    <a class="btn sm ghost icon" href="sms:${esc(t)}" title="SMS" aria-label="SMS">${icon('chat', 'sm')}</a>
+    <a class="btn sm ghost icon wa-ic" href="https://wa.me/${esc(wa)}" target="_blank" rel="noopener" title="WhatsApp" aria-label="WhatsApp">${icon('wa', 'sm')}</a></span>`;
+}
+const canPickContacts = () => !!(navigator.contacts && navigator.contacts.select);
+function contactPickBtns(formSel) {
+  return `<div class="row" style="gap:.4rem;flex-wrap:wrap;margin:-.2rem 0 .6rem">${canPickContacts() ? `<button type="button" class="btn sm" data-act="pick-contact" data-f="${esc(formSel)}">${icon('user', 'sm')} From my contacts</button>` : ''}
+    <label class="btn sm ghost" style="cursor:pointer">${icon('link', 'sm')} Import contact card<input type="file" accept=".vcf,text/vcard,text/x-vcard" data-input="vcf" data-f="${esc(formSel)}" hidden></label></div>`;
+}
+/** Reads the first name and phone from a .vcf (contact card shared from the phone's Contacts app) */
+function parseVcf(txt) {
+  const out = [];
+  String(txt || '').split(/END:VCARD/i).forEach((card) => {
+    const fn = /\nFN[^:]*:(.+)/i.exec('\n' + card);
+    const n = /\nN[^:]*:(.+)/i.exec('\n' + card);
+    const tel = /\nTEL[^:]*:(.+)/i.exec('\n' + card);
+    const name = (fn ? fn[1] : n ? n[1].split(';').filter(Boolean).reverse().join(' ') : '').trim();
+    if (name || tel) out.push({ name, phone: tel ? tel[1].trim() : '' });
+  });
+  return out;
+}
+function fillContact(formSel, c) {
+  const f = document.querySelector(formSel);
+  if (!f || !c) return;
+  if (f.elements.name && c.name) f.elements.name.value = c.name;
+  if (f.elements.phone && c.phone) f.elements.phone.value = normPhone(c.phone);
+  if (f.elements.customerName && c.name) f.elements.customerName.value = c.name;
+  if (f.elements.customerPhone && c.phone) f.elements.customerPhone.value = normPhone(c.phone);
+  const ph = normPhone(c.phone);
+  const dup = ph && customers().find((x) => normPhone(x.Phone) === ph);
+  if (dup && formSel !== '#con-form') toast(dup.Name + ' already has this number', 'bad');
+  else toast('Filled in from your contacts', 'ok');
+}
+function phoneHint(v) { const n = normPhone(v); return !v || phoneClear(n) ? '' : 'Check the country code (e.g. +231 for Liberia, +86 China, +233 Ghana)'; }
+
+function customerRemoveModal() {
+  const c = customers().find((x) => x.CustomerID === S.ui.crmId) || {};
+  return `<div class="modal-head"><h2>Remove ${esc(c.Name || '')}?</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <p class="muted">If nothing was ever recorded for this ${esc(lc(L('customer')))}, they are deleted. If they have sales, payments or invoices, they are <b>hidden</b>: the history stays, but they are no longer offered at the till. You can bring a hidden one back.</p>
+    ${num(c.BalanceUSD) > 0.004 ? `<div class="card flat" style="background:var(--warn-soft)">${icon('alert', 'sm')} Owes ${fmtUSD(c.BalanceUSD)}. Collect it first, or choose Hide.</div>` : ''}
+    <form id="crm-form" onsubmit="return false"><div class="field"><label>Why?</label><select name="why"><option>Added twice by mistake</option><option>Wrong name or number</option><option>Test entry</option><option>No longer a customer</option><option>Other</option></select></div>
+      <div class="row" style="gap:.5rem"><button class="btn ghost" type="button" data-act="close">Cancel</button>
+        <button class="btn" type="button" data-act="crm-do" data-m="hide">Hide</button><button class="btn danger grow" type="button" data-act="crm-do" data-m="auto">${icon('trash', 'sm')} Remove</button></div></form>`;
+}
+
+function viewCustomers() {
+  const q = (S.ui.custListQ || '').toLowerCase();
+  const list = customers().filter((c) => !q || (c.Name + ' ' + c.Phone).toLowerCase().indexOf(q) >= 0);
+  const total = list.reduce((t, c) => t + Math.max(0, c.BalanceUSD), 0);
+  return `<div class="page-head"><div><h2>${esc(L('customers'))} &amp; credit ${helpBtn('customers')}</h2></div>
+      <div class="row" style="gap:.4rem">${can('CUSTOMER_MANAGE') && navigator.onLine ? `<button class="btn ghost sm" data-act="cust-hidden">Hidden</button>` : ''}
+      ${canAny('CUSTOMER_MANAGE', 'CREDIT_SALE') ? `<button class="btn primary" data-act="new-customer">${icon('plus', 'sm')} New ${esc(lc(L('customer')))}</button>` : ''}</div></div>
+    <div class="kpis" style="margin-bottom:.8rem"><div class="kpi"><div class="k">Owed to the business</div><div class="v">${fmtUSD(total)}</div><div class="s">${fmtLRD(total * rate())}</div></div>
+      <div class="kpi"><div class="k">${esc(L('customers'))}</div><div class="v">${list.length}</div></div></div>
+    <div class="searchbox" style="max-width:380px;margin-bottom:.8rem">${icon('search')}<input id="custlist-q" type="text" placeholder="Search name or phone" value="${esc(S.ui.custListQ || '')}" data-input="custlist-q"></div>
+    <div class="card" id="cust-table">${list.map((c) => `<div class="crow">
+        <span class="avatar sm">${esc(initials(c.Name))}</span>
+        <span class="grow"><b>${esc(c.Name)}</b>${c._pending ? ' <span class="badge warn">not synced</span>' : ''}<div class="muted small">${esc(c.Phone || 'no phone')}${num(c.CreditLimitUSD) ? ' · limit ' + fmtUSD(c.CreditLimitUSD) : ''}</div></span>
+        ${contactBtns(c.Phone, c.Name)}
+        <span class="right num crow-bal"><b class="${c.BalanceUSD > 0.004 ? '' : 'muted'}">${fmtUSD(c.BalanceUSD)}</b>${curTwo() ? `<div class="muted small">${fmtLRD(c.BalanceUSD * rate())}</div>` : ''}</span>
+        <span class="crow-acts">${can('CREDIT_COLLECT') && c.BalanceUSD > 0.004 ? `<button class="btn sm primary" data-act="collect" data-id="${esc(c.CustomerID)}">Receive</button>` : ''}
+        ${can('CUSTOMER_MANAGE') ? `<button class="btn sm ghost" data-act="edit-customer" data-id="${esc(c.CustomerID)}">Edit</button>` : ''}
+        ${can('CUSTOMER_MANAGE') && !c._pending ? `<button class="btn sm ghost icon" data-act="cust-remove" data-id="${esc(c.CustomerID)}" title="Remove">${icon('trash', 'sm')}</button>` : ''}</span></div>`).join('') || '<div class="empty">No customers</div>'}
+    </div>`;
+}
+function customerForm(c) {
+  c = c || {};
+  return `<div class="modal-head"><h2>${c.CustomerID ? 'Edit' : 'New'} ${esc(lc(L('customer')))}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <form data-form="customer" data-id="${esc(c.CustomerID || '')}" id="cust-form">
+      ${c.CustomerID ? '' : contactPickBtns('#cust-form')}
+      <div class="field"><label>Name</label><input name="name" type="text" required value="${esc(c.Name || '')}"></div>
+      <div class="grid2"><div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(c.Phone || '')}" data-input="phone-check" placeholder="+231 77 000 0000"><div class="muted small ph-hint">${esc(phoneHint(c.Phone))}</div></div>
+      <div class="field"><label>Credit limit (${esc(curName('USD'))})</label><input name="limit" type="number" step="any" value="${esc(c.CreditLimitUSD || '')}" ${can('CUSTOMER_MANAGE') ? '' : 'disabled'}></div></div>
+      <div class="field"><label>E-mail (for invoices and receipts)</label><input name="email" type="email" value="${esc(c.Email || '')}"></div>
+      <div class="field"><label>Notes</label><input name="notes" type="text" value="${esc(c.Notes || '')}"></div>
+      <button class="btn primary block" type="submit">Save</button></form>`;
+}
+
+/* =====================================================================
+ * Suppliers: list, deliveries with notes and costs, call/SMS/WhatsApp, pay
+ * ===================================================================== */
+async function loadSuppliers(fresh) {
+  if (!S.vc) await vcLoad();
+  const saved = vcGet('suppliers');
+  if (saved && !S.sup) S.sup = Object.assign({ at: saved.at }, saved.data);
+  if (!navigator.onLine || !S.session.token) { render(); return; }
+  S.ui.supLoading = true; render();
+  try { const d = await adminCall('supplierData', { fresh: fresh === true || undefined }); S.sup = Object.assign({ at: nowISO() }, d); vcPut('suppliers', d); }
+  catch (e) { if (!S.sup) S.ui.supErr = e.message; }
+  S.ui.supLoading = false; render();
+}
+function supName(id) { const s = (S.snap.suppliers || []).find((x) => x.SupplierID === id) || (S.sup && S.sup.suppliers || []).find((x) => x.SupplierID === id); return s ? s.Name : (id ? id : 'No supplier'); }
+function viewSuppliers() {
+  if (!S.sup && !S.ui.supLoading && !S.ui.supTried) { S.ui.supTried = true; setTimeout(() => loadSuppliers(), 0); }
+  const d = S.sup;
+  if (S.ui.supId) return supplierDetail(S.ui.supId);
+  const q = (S.ui.supQ || '').toLowerCase();
+  const list = d ? d.suppliers.filter((s) => s.Status !== 'DELETED' && (!q || (s.Name + ' ' + s.Phone + ' ' + s.ContactPerson).toLowerCase().indexOf(q) >= 0)) : [];
+  const owe = list.reduce((a, s) => a + Math.max(0, s.balanceUSD), 0);
+  return `<div class="page-head"><div><h2>Suppliers ${helpBtn('suppliers')}</h2><div class="sub">What you bought, from whom, at what cost — and what you owe</div></div>
+      <div class="row" style="gap:.4rem">${freshLine(d && d.at, S.ui.supLoading)}<button class="btn ghost" data-act="sup-reload">${icon('sync', 'sm')}</button>
+      ${can('STOCK_INTAKE') && store().Type !== 'HQ' ? `<button class="btn" data-act="intake">${icon('truck', 'sm')} Receive stock</button>` : ''}
+      ${can('SUPPLIER_MANAGE') ? `<button class="btn primary" data-act="sup-new">${icon('plus', 'sm')} New supplier</button>` : ''}</div></div>
+    ${!d ? `<div class="card empty">${S.ui.supLoading ? '<span class="spin"></span> Loading…' : esc(S.ui.supErr || 'Needs internet the first time.')}</div>` : `
+    <div class="kpis" style="margin-bottom:.8rem"><div class="kpi"><div class="k">You owe suppliers</div><div class="v">${fmtUSD(owe)}</div></div>
+      <div class="kpi"><div class="k">Suppliers</div><div class="v">${list.length}</div></div><div class="kpi"><div class="k">Deliveries</div><div class="v">${d.deliveries.length}</div></div></div>
+    <div class="searchbox" style="max-width:380px;margin-bottom:.8rem">${icon('search')}<input id="sup-q" type="text" placeholder="Search supplier" value="${esc(S.ui.supQ || '')}" data-input="sup-q"></div>
+    <div class="card">${list.map((s) => `<div class="crow" data-act="sup-open" data-id="${esc(s.SupplierID)}" style="cursor:pointer"><span class="avatar sm">${esc(initials(s.Name))}</span>
+        <span class="grow"><b>${esc(s.Name)}</b><div class="muted small">${esc([s.ContactPerson, s.Phone].filter(Boolean).join(' · ') || 'no phone')}${s.lastDelivery ? ' · last delivery ' + esc(fmtDay(s.lastDelivery)) : ''}</div></span>
+        ${contactBtns(s.Phone, s.Name)}
+        <span class="right num crow-bal"><b class="${s.balanceUSD > 0.004 ? '' : 'muted'}">${fmtUSD(s.balanceUSD)}</b><div class="muted small">${s.deliveries} deliver${s.deliveries === 1 ? 'y' : 'ies'}</div></span></div>`).join('') || '<div class="empty">No suppliers yet.</div>'}</div>`}`;
+}
+function supplierDetail(id) {
+  const d = S.sup || { suppliers: [], deliveries: [] };
+  const s = d.suppliers.find((x) => x.SupplierID === id) || { Name: supName(id), SupplierID: id };
+  const dels = d.deliveries.filter((x) => x.supplierId === id);
+  return `<div class="page-head"><div><button class="btn ghost sm" data-act="sup-back">← All suppliers</button><h2 style="margin-top:.4rem">${esc(s.Name)}</h2>
+      <div class="sub">${esc([s.ContactPerson, s.Phone, s.Address].filter(Boolean).join(' · '))}</div></div>
+      <div class="row" style="gap:.4rem;flex-wrap:wrap">${contactBtns(s.Phone, s.Name)}
+      ${can('SUPPLIER_PAY') && store().Type !== 'HQ' ? `<button class="btn primary" data-act="sup-pay" data-id="${esc(id)}">${icon('cash', 'sm')} Pay supplier</button>` : ''}
+      ${can('SUPPLIER_MANAGE') ? `<button class="btn ghost" data-act="sup-edit" data-id="${esc(id)}">Edit</button>` : ''}</div></div>
+    <div class="kpis" style="margin-bottom:.8rem"><div class="kpi"><div class="k">You owe</div><div class="v">${fmtUSD(s.balanceUSD || 0)}</div></div><div class="kpi"><div class="k">Deliveries</div><div class="v">${dels.length}</div></div></div>
+    ${s.Notes ? `<p class="muted">${esc(s.Notes)}</p>` : ''}
+    <h3>Deliveries — newest first</h3>
+    ${dels.map((x) => `<div class="card dlv"><div class="row between"><b>${esc(fmtDay(x.at))}${x.invoiceNo ? ' · invoice ' + esc(x.invoiceNo) : ''}</b>${x.totalCost !== undefined ? `<b class="num">${fmtCur(x.totalCost, x.currency)}</b>` : ''}</div>
+        ${x.note ? `<div class="dlv-note">${icon('edit', 'sm')} ${esc(x.note)}</div>` : ''}
+        <div class="olines" style="border:0;margin:.3rem 0 0;padding:0">${x.items.map((it) => `<div><span>${fmtQty(it.qty)} × ${esc(it.name)}${it.unitCost !== undefined ? ' @ ' + fmtCur(it.unitCost, x.currency) + (num(it.extra) ? ' <span class="muted small">+ ' + fmtCur(it.extra, x.currency) + ' extra = ' + fmtCur(num(it.unitCost) + num(it.extra), x.currency) + ' landed</span>' : '') : ''}</span>${it.unitCost !== undefined ? `<span class="num">${fmtCur(num(it.unitCost) * num(it.qty), x.currency)}</span>` : ''}</div>`).join('')}</div>
+        ${(x.extras || []).length ? `<div class="muted small" style="margin-top:.3rem">Extra costs: ${x.extras.map((e) => esc(e.name) + ' ' + fmtCur(e.amount, e.currency) + ' (shared by ' + esc(SPLIT_NAMES[e.split] || e.split) + ')').join(' · ')}</div>` : ''}
+        <div class="muted small">${esc(storeName(x.storeId))}${x.paidUSD ? ' · paid on delivery ' + fmtUSD(x.paidUSD) : ''}</div></div>`).join('') || '<div class="card empty">No deliveries recorded from this supplier yet.</div>'}`;
+}
+function supplierForm(s) {
+  s = s || {};
+  return `<div class="modal-head"><h2>${s.SupplierID ? 'Edit' : 'New'} supplier</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <form data-form="supplier" data-id="${esc(s.SupplierID || '')}" id="sup-form">${s.SupplierID ? '' : contactPickBtns('#sup-form')}
+      <div class="field"><label>Name</label><input name="name" type="text" required value="${esc(s.Name || '')}"></div>
+      <div class="grid2"><div class="field"><label>Contact person</label><input name="contactPerson" type="text" value="${esc(s.ContactPerson || '')}"></div>
+        <div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(s.Phone || '')}" data-input="phone-check" placeholder="+86 138 0000 0000"><div class="muted small ph-hint">${esc(phoneHint(s.Phone))}</div></div></div>
+      <div class="field"><label>Address / country</label><input name="address" type="text" value="${esc(s.Address || '')}"></div>
+      <div class="field"><label>Notes</label><input name="notes" type="text" value="${esc(s.Notes || '')}" placeholder="e.g. sends by sea every 6 weeks"></div>
+      <button class="btn primary block" type="submit">Save supplier</button></form>`;
+}
+function supPayModal() {
+  const s = (S.sup && S.sup.suppliers || []).find((x) => x.SupplierID === S.ui.supPay) || { Name: supName(S.ui.supPay) };
+  return `<div class="modal-head"><h2>Pay ${esc(s.Name)}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    ${s.balanceUSD ? `<p class="muted">You owe ${fmtUSD(s.balanceUSD)}</p>` : ''}
+    <form data-form="sup-pay"><div class="grid2"><div class="field"><label>Currency</label><select name="currency">${curOptions('USD')}</select></div>
+      <div class="field"><label>Amount</label><input name="amount" type="number" step="any" min="0" required class="bigin"></div></div>
+      <div class="field"><label>Paid from</label><div class="seg pot-seg">${POT_NAMES.map((k, i) => `<label><input type="radio" name="pot" value="${k[0]}" ${i ? '' : 'checked'}> ${k[1]}</label>`).join('')}</div></div>
+      <div class="field"><label>Reference / note</label><input name="note" type="text"></div>
+      <button class="btn primary block" type="submit">Save payment</button></form>`;
+}
+
+/* ---------- Receive stock: note, last cost, extra costs shared by weight / value / quantity / by hand ---------- */
+const SPLIT_NAMES = { weight: 'weight', value: 'value', qty: 'quantity', manual: 'hand' };
+function lastCost(pid) { const l = S.sup && S.sup.lastCost && S.sup.lastCost[pid]; return l || null; }
+/** Shares each extra cost over the lines; returns per-line extra per unit (in the delivery currency). */
+function landedShares(ls, extras, cur) {
+  const per = ls.map(() => 0);
+  extras.forEach((x) => {
+    const amt = num(x.amount); if (!(amt > 0)) return;
+    const inCur = x.currency === cur ? amt : (cur === 'USD' ? amt / rate() : amt * rate());
+    let w = ls.map((l) => {
+      const q = num(l.qty);
+      if (x.split === 'weight') return q * num(l.weight);
+      if (x.split === 'qty') return q;
+      if (x.split === 'manual') return 0;
+      return q * num(l.unitCost);
+    });
+    if (x.split === 'manual') { ls.forEach((l, i) => { const q = num(l.qty); per[i] += q > 0 ? num((l.manual || {})[x.k]) / q : 0; }); return; }
+    let tot = w.reduce((a, b) => a + b, 0);
+    if (!(tot > 0)) { w = ls.map((l) => num(l.qty) * num(l.unitCost)); tot = w.reduce((a, b) => a + b, 0); }
+    if (!(tot > 0)) { w = ls.map((l) => num(l.qty)); tot = w.reduce((a, b) => a + b, 0); }
+    ls.forEach((l, i) => { const q = num(l.qty); if (q > 0 && tot > 0) per[i] += inCur * w[i] / tot / q; });
+  });
+  return per;
+}
+function intakeModal() {
+  if (!S.sup && navigator.onLine && S.session.token && !S.ui.supTried) { S.ui.supTried = true; loadSuppliers().then(() => { if (modalFn === intakeModal) refreshModal(); }); }
+  const sups = S.snap.suppliers || [];
+  const simple = !feature('Suppliers');
+  const it = S.ui.intake || (S.ui.intake = { currency: 'USD', extras: [] });
+  const cur = it.currency;
+  const shares = landedShares(lines, it.extras, cur);
+  const needW = it.extras.some((x) => x.split === 'weight');
+  const totGoods = lines.reduce((a, l) => a + num(l.qty) * num(l.unitCost), 0);
+  const totExtra = lines.reduce((a, l, i) => a + num(l.qty) * shares[i], 0);
+  return `<div class="modal-head"><h2>${simple ? 'Add stock' : 'Receive stock from supplier'} ${helpBtn('intake')}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <form data-form="intake">
+      ${simple ? '<input type="hidden" name="supplierId" value=""><input type="hidden" name="invoiceNo" value="">' : `<div class="grid2"><div class="field"><label>Supplier</label><select name="supplierId"><option value="">— none —</option>${sups.map((s) => `<option value="${esc(s.SupplierID)}" ${it.supplierId === s.SupplierID ? 'selected' : ''}>${esc(s.Name)}</option>`).join('')}</select></div>
+      <div class="field"><label>Invoice no.</label><input name="invoiceNo" type="text" value="${esc(it.invoiceNo || '')}" data-input="in-f" data-k="invoiceNo"></div></div>`}
+      <div class="grid2"><div class="field"><label>Currency of costs</label><select name="currency" data-input="in-cur">${curOptions(cur)}</select></div>
+      ${simple ? '<input type="hidden" name="paid" value="0">' : `<div class="field"><label>Paid to the supplier now</label><input name="paid" type="number" step="any" value="${esc(it.paid || 0)}" data-input="in-f" data-k="paid"></div>`}</div>
+      ${simple ? '' : `<div class="field"><label>Note — what you bought <span class="muted small">(to compare later)</span></label><textarea name="note" rows="2" data-input="in-f" data-k="note" placeholder="e.g. 10 rolls of lace from Guangzhou, better quality than last time">${esc(it.note || '')}</textarea></div>`}
+      <label>Items</label>
+      <div id="lines">${lines.map((l, i) => { const lc0 = lastCost(l.productId); const p = productById(l.productId) || {};
+        return `<div class="in-line"><div class="row" style="gap:.4rem">
+          <select class="grow" data-input="line" data-i="${i}" data-f="productId" style="min-width:150px">${productOptions(l.productId)}</select>
+          <input type="number" step="any" placeholder="Qty" value="${esc(l.qty)}" data-input="line" data-i="${i}" data-f="qty" style="width:80px">
+          <input type="number" step="any" placeholder="Unit cost" value="${esc(l.unitCost)}" data-input="line" data-i="${i}" data-f="unitCost" style="width:100px">
+          ${needW ? `<input type="number" step="any" placeholder="kg each" value="${esc(l.weight !== undefined ? l.weight : (p.WeightKg || ''))}" data-input="line" data-i="${i}" data-f="weight" style="width:84px" title="Weight of one unit (kg)">` : ''}
+          <button class="btn ghost icon sm" type="button" data-act="line-del" data-i="${i}">${icon('trash', 'sm')}</button></div>
+          <div class="muted small in-meta">${lc0 ? 'Last time: ' + fmtCur(lc0.cost, lc0.currency) + (lc0.landed > lc0.cost + 0.0001 ? ' (landed ' + fmtCur(lc0.landed, lc0.currency) + ')' : '') + ' · ' + esc(fmtDay(lc0.at)) + ' · ' + esc(supName(lc0.supplierId)) : ''}
+            ${shares[i] > 0 ? `<b> · extra ${fmtCur(shares[i], cur)} each → landed ${fmtCur(num(l.unitCost) + shares[i], cur)}</b>` : ''}</div></div>`; }).join('')}</div>
+      <button class="btn sm" type="button" data-act="line-add" data-kind="intake">${icon('plus', 'sm')} Add item</button>
+      ${simple ? '' : `<div class="card flat in-extra"><div class="row between"><b>Extra costs for this delivery</b><button class="btn sm" type="button" data-act="in-extra-add">${icon('plus', 'sm')} Add</button></div>
+        <p class="muted small" style="margin:.2rem 0 .4rem">Transport, shipping, clearing, customs… They are shared over the items, so each item's cost (and profit) is right. Heavy goods: share by weight. Customs: usually by value.</p>
+        ${it.extras.map((x, k) => `<div class="ex-row"><input type="text" value="${esc(x.name)}" placeholder="e.g. Shipping" data-input="ex" data-k="${k}" data-f="name">
+          <input type="number" step="any" value="${esc(x.amount)}" placeholder="Amount" data-input="ex" data-k="${k}" data-f="amount">
+          <select data-input="ex" data-k="${k}" data-f="currency">${curOptions(x.currency)}</select>
+          <select data-input="ex" data-k="${k}" data-f="split">${Object.keys(SPLIT_NAMES).map((s) => `<option value="${s}" ${x.split === s ? 'selected' : ''}>by ${SPLIT_NAMES[s]}</option>`).join('')}</select>
+          <select data-input="ex" data-k="${k}" data-f="pot"><option value="cash" ${x.pot === 'cash' ? 'selected' : ''}>paid in cash</option><option value="mobile" ${x.pot === 'mobile' ? 'selected' : ''}>paid by mobile money</option><option value="bank" ${x.pot === 'bank' ? 'selected' : ''}>paid from bank</option><option value="unpaid" ${x.pot === 'unpaid' ? 'selected' : ''}>not paid yet</option></select>
+          <button class="btn ghost icon sm" type="button" data-act="in-extra-del" data-k="${k}">${icon('trash', 'sm')}</button>
+          ${x.split === 'manual' ? `<div class="ex-man">${lines.map((l, i) => `<label class="small">${esc(pname(productById(l.productId)) || '')}<input type="number" step="any" value="${esc((l.manual || {})[x.k] || '')}" data-input="ex-man" data-i="${i}" data-k="${esc(x.k)}"></label>`).join('')}</div>` : ''}</div>`).join('')}
+        ${totExtra > 0 ? `<div class="olines" style="margin:.4rem 0 0"><div><span>Goods (to the supplier)</span><b class="num">${fmtCur(totGoods, cur)}</b></div><div><span>Extra costs</span><b class="num">${fmtCur(totExtra, cur)}</b></div><div><span><b>Landed total</b></span><b class="num">${fmtCur(totGoods + totExtra, cur)}</b></div></div>` : ''}</div>`}
+      <button class="btn primary block" style="margin-top:1rem" type="submit">${simple ? 'Add to stock' : 'Save delivery'}</button></form>`;
+}
+function intakeSimple() { return intakeModal(); }
+
+/* =====================================================================
+ * Money: both currencies in one entry, link to a job (invoice), invoice payments explained
+ * ===================================================================== */
+function openJobs() { return (S.contracts || []).filter((c) => c.InvoiceNo && ['INVOICED', 'PART_PAID', 'PAID'].indexOf(c.Status) >= 0); }
+function potLabel(k, t) { const x = POT_NAMES.find((p) => p[0] === (k || 'cash')); return x ? x[1] : 'Cash'; }
+function potSelect(t, val, attrs) {
+  return `<select ${attrs}>${POT_NAMES.map((p) => `<option value="${p[0]}" ${(val || 'cash') === p[0] ? 'selected' : ''}>${t === 'expense' ? 'from ' : 'into '}${p[1].toLowerCase()}</option>`).join('')}</select>`;
+}
+/* v2.2.1: one entry, several lines — each line has its own amount, currency and "received into" / "paid from" */
+function mLines() {
+  if (!S.ui.mLines) S.ui.mLines = [{ k: 'l' + Date.now(), amount: '', cur: 'USD', pot: 'cash' }];
+  return S.ui.mLines;
+}
+function mLinesTotal(L) {
+  const by = {}; L.forEach((l) => { const a = num(l.amount); if (a > 0) by[l.cur] = (by[l.cur] || 0) + a; });
+  return Object.keys(by).map((c) => fmtCur(by[c], c)).join(' + ');
+}
+function mLinesHtml(t) {
+  const L = mLines(); const two = curTwo();
+  const tot = mLinesTotal(L);
+  return `<div class="field ml-box"><label>Amount and ${t === 'expense' ? 'where it was paid from' : 'where it was received'}</label>
+    ${L.map((l, i) => `<div class="ml-line ${two ? '' : 'one'}">
+      <input type="number" step="any" min="0" inputmode="decimal" class="bigin" placeholder="0" value="${esc(l.amount)}" data-input="ml" data-i="${i}" data-f="amount" aria-label="Amount">
+      ${two ? `<select data-input="ml" data-i="${i}" data-f="cur" aria-label="Currency">${curOptions(l.cur)}</select>` : ''}
+      ${potSelect(t, l.pot, `data-input="ml" data-i="${i}" data-f="pot" aria-label="${t === 'expense' ? 'Paid from' : 'Received into'}"`)}
+      ${L.length > 1 ? `<button type="button" class="btn ghost icon sm" data-act="ml-del" data-i="${i}" aria-label="Remove line">${icon('x', 'sm')}</button>` : ''}
+    </div>`).join('')}
+    <div class="row between" style="align-items:center;margin-top:.3rem"><button type="button" class="btn sm" data-act="ml-add">${icon('plus', 'sm')} Add another line</button>
+      <span class="muted small" id="ml-tot">${L.length > 1 && tot ? 'Total: <b>' + tot + '</b>' : ''}</span></div>
+    <p class="muted small" style="margin:.3rem 0 0">Got it in different ways${two ? ' or currencies' : ''}? e.g. ${fmtCur(50, 'USD')} cash${two ? ' + ' + fmtCur(3000, 'LRD') + ' mobile money' : ' + ' + fmtCur(20, 'USD') + ' bank'} — add a line for each part. It is saved as one entry.</p></div>`;
+}
+function moneyForm(t, e) {
+  const cats = moneyCats(t).map((c) => c.Name);
+  if (e && cats.indexOf(e.category) < 0) cats.unshift(e.category);
+  const dt = e ? new Date(e.timestamp) : new Date();
+  const dstr = new Date(dt.getTime() - dt.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+  const jobs = t === 'expense' && feature('Contracts') ? openJobs() : [];
+  return `<div class="grid2"><div class="field"><label>Category</label><select name="category" required data-input="m-catpick">${cats.map((c) => `<option ${e && e.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+        <div class="field"><label>${t === 'expense' ? 'Paid to' : 'Received from'}</label><input name="party" type="text" value="${esc(e ? e.party : '')}"></div></div>
+      <div class="ci-warn" id="ci-warn" ${e || t !== 'income' || !/contract income/i.test(cats[0] || '') ? 'hidden' : ''}>${icon('alert', 'sm')} Payments on invoices are recorded automatically when you use <b>Record payment</b> on the invoice — don't add them here again.</div>
+      <div class="field"><label>Description</label><input name="description" type="text" value="${esc(e ? e.description : '')}"></div>
+      ${e ? `<div class="grid2"><div class="field"><label>Amount</label><div class="row" style="gap:.3rem"><input name="amount" type="number" step="any" min="0" required value="${esc(e.amount)}" class="bigin" style="flex:1">${curTwo() || e.currency !== 'USD' ? `<select name="currency">${curOptions(e.currency)}</select>` : `<input type="hidden" name="currency" value="${esc(e.currency)}">`}</div></div>
+        <div class="field"><label>${t === 'expense' ? 'Paid from' : 'Received into'}</label>${potSelect(t, e.pot, 'name="pot"')}</div></div>
+        ${e.groupId ? `<p class="muted small" style="margin:-.3rem 0 .6rem">This is one part of an entry with several lines. You are changing this part only.</p>` : ''}`
+      : mLinesHtml(t)}
+      ${jobs.length ? `<div class="field"><label>For a job (invoice) <span class="muted small">— optional, shows the profit of custom work</span></label><select name="jobId"><option value="">— not for a job —</option>${jobs.map((c) => `<option value="${esc(c.ContractID)}" ${e && e.jobId === c.ContractID ? 'selected' : ''}>${esc(c.InvoiceNo)} · ${esc(c.Title)} · ${esc(c.CustomerName)}</option>`).join('')}</select></div>` : ''}
+      ${e ? `<div class="field"><label>Date</label><input name="date" type="date" value="${dstr}" max="${new Date().toISOString().slice(0, 10)}"></div>
+        <p class="muted small">The exchange rate stays the one used on the day it was first recorded${e.rate ? ' (' + fmtQty(e.rate) + ')' : ''}, so older reports don't change.</p>` : ''}`;
+}
+FORMS.money = (f) => {
+  const t = f.dataset.t;
+  const L = mLines().map((l) => ({ amount: num(l.amount), cur: curTwo() ? l.cur : 'USD', pot: l.pot || 'cash' })).filter((l) => l.amount > 0);
+  if (!L.length) { toast('Enter an amount', 'bad'); return; }
+  const base = { category: f.category.value, description: f.description.value.trim() };
+  if (t === 'expense') base.paidTo = f.party.value.trim(); else base.receivedFrom = f.party.value.trim();
+  if (f.jobId && f.jobId.value) base.jobId = f.jobId.value;
+  const groupId = L.length > 1 ? 'G-' + uuid().slice(0, 13) : undefined;
+  L.forEach((l) => {
+    const r = Object.assign({}, base, { currency: l.cur, amount: l.amount, groupId });
+    if (l.pot !== 'cash') r.pot = l.pot;
+    enqueue(t, r);
+  });
+  const tot = mLinesTotal(L.map((l) => ({ amount: l.amount, cur: l.cur })));
+  S.ui.mLines = null;
+  toast((t === 'expense' ? 'Expense' : 'Income') + ' saved' + (L.length > 1 ? ' (' + tot + ')' : ''), 'ok');
+  if (modalFn === moneyNewModal) closeModal();
+  render();
+};
+/* re-draw the pop-up without losing what was typed in its other boxes */
+function refreshModalKeep() {
+  const f = $('#modal form'); const keep = {};
+  if (f) Array.from(f.elements).forEach((x) => { if (x.name && x.type !== 'radio' && x.type !== 'checkbox') keep[x.name] = x.value; });
+  refreshModal();
+  const g = $('#modal form');
+  if (g) Object.keys(keep).forEach((n) => { const x = g.elements[n]; if (x && x.value !== undefined && !(x instanceof RadioNodeList)) x.value = keep[n]; });
+}
+Object.assign(ACT, {
+  'ml-add': () => { const L = mLines(); const last = L[L.length - 1] || {}; L.push({ k: 'l' + Date.now(), amount: '', cur: curTwo() && last.cur === 'USD' ? 'LRD' : 'USD', pot: 'cash' }); refreshModalKeep();
+    const a = document.querySelectorAll('#modal [data-input=ml][data-f=amount]'); if (a.length) a[a.length - 1].focus(); },
+  'ml-del': (el) => { mLines().splice(+el.dataset.i, 1); refreshModalKeep(); }
+});
+const CONTRACT_INCOME = /^contract income$/i;
+
+/* =====================================================================
+ * Quotes & invoices: saved list first, customer picker that works on phones, units as a list, job profit
+ * ===================================================================== */
+async function loadContracts(fresh) {
+  if (!S.vc) await vcLoad();
+  const saved = vcGet('contracts');
+  if (saved && !S.contracts) { S.contracts = saved.data; S.ui.conAt = saved.at; }
+  if (!navigator.onLine || !S.session.token) { render(); return; }
+  S.ui.conLoading = true; render();
+  try { const r = await adminCall('contractList', { fresh: fresh === true || undefined }); S.contracts = r.contracts; S.ui.conAt = nowISO(); vcPut('contracts', r.contracts); }
+  catch (e) { if (!S.contracts) toast(e.message, 'bad'); }
+  S.ui.conLoading = false; render();
+}
+const CON_UNITS = ['pcs', 'yards', 'metres', 'sets', 'pairs', 'dozen', 'bundles', 'rolls', 'bags', 'kg', 'litres', 'hours', 'days', 'trips', 'job'];
+function conUnitSelect(i, v) {
+  const list = CON_UNITS.slice(); if (v && list.indexOf(v) < 0) list.unshift(v);
+  return `<select name="unit_${i}" data-input="con-unit" data-i="${i}"><option value="">—</option>${list.map((u) => `<option ${u === v ? 'selected' : ''}>${esc(u)}</option>`).join('')}<option value="__other">Other…</option></select>`;
+}
+function conCustSuggest(q) {
+  q = String(q || '').trim().toLowerCase();
+  const list = customers().filter((c) => !q || (c.Name + ' ' + c.Phone).toLowerCase().indexOf(q) >= 0).slice(0, 6);
+  if (!list.length) return q ? `<div class="sug-empty muted small">New ${esc(lc(L('customer')))}: “${esc(q)}” — fill in the phone below</div>` : '';
+  return list.map((c) => `<button type="button" class="sug" data-act="con-cust-pick" data-id="${esc(c.CustomerID)}"><b>${esc(c.Name)}</b><span class="muted small">${esc(c.Phone || '')}</span></button>`).join('');
+}
+function jobCard(c) {
+  if (!c.InvoiceNo || (!num(c.Spent) && !can('EXPENSE_RECORD'))) return '';
+  const prof = can('VIEW_COST_PROFIT');
+  return `<div class="card" style="margin-top:1rem"><div class="row between"><h3 style="margin:0">Job profit ${helpBtn('job')}</h3>
+      ${can('EXPENSE_RECORD') && store().Type !== 'HQ' ? `<button class="btn sm" data-act="job-expense" data-id="${esc(c.ContractID)}">${icon('plus', 'sm')} Add a cost for this job</button>` : ''}</div>
+    <div class="olines" style="border:0;margin:.4rem 0 0;padding:0">
+      <div><span>Agreed (total)</span><b class="num">${fmtCur(c.Total, c.Currency)}</b></div>
+      <div><span>Received so far</span><span class="num">${fmtCur(c.Paid, c.Currency)}</span></div>
+      <div><span>Spent on the job${c.SpentCount ? ' (' + c.SpentCount + ' cost' + (c.SpentCount === 1 ? '' : 's') + ')' : ''}</span><span class="num">−${fmtCur(c.Spent || 0, c.Currency)}</span></div>
+      ${prof ? `<div><span><b>Profit so far</b></span><b class="num ${num(c.ProfitSoFar) < 0 ? 'neg' : 'pos'}">${fmtCur(c.ProfitSoFar, c.Currency)}</b></div>
+      <div class="muted"><span>Profit when fully paid</span><span class="num">${fmtCur(c.ProfitExpected, c.Currency)}</span></div>` : ''}</div>
+    <p class="muted small" style="margin:.4rem 0 0">Costs are expenses saved with “For a job” = this invoice (materials, labour, transport). Payments on this invoice are already in Money as “Contract Income”.</p></div>`;
+}
+
+/* =====================================================================
+ * Reports: more views — products per month, categories, stock value, jobs
+ * ===================================================================== */
+const REP_VIEWS = [['overview', 'Overview'], ['products', 'Products'], ['categories', 'Categories'], ['stockv', 'Stock value'], ['jobs', 'Jobs']];
+const PV_PERIODS = [['month', 'This month'], ['lastmonth', 'Last month'], ['3m', '3 months'], ['6m', '6 months'], ['year', 'This year']];
+function pvRange(p) {
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0); const tm = new Date(+d0 + 864e5);
+  if (p === 'lastmonth') return [new Date(d0.getFullYear(), d0.getMonth() - 1, 1), new Date(d0.getFullYear(), d0.getMonth(), 1)];
+  if (p === '3m') return [new Date(d0.getFullYear(), d0.getMonth() - 2, 1), tm];
+  if (p === '6m') return [new Date(d0.getFullYear(), d0.getMonth() - 5, 1), tm];
+  if (p === 'year') return [new Date(d0.getFullYear(), 0, 1), tm];
+  return [new Date(d0.getFullYear(), d0.getMonth(), 1), tm];
+}
+async function loadPV(fresh) {
+  const p = S.ui.pvP || '3m';
+  const key = 'pv|' + p + '|' + S.ui.reportStore;
+  if (!S.vc) await vcLoad();
+  const saved = vcGet(key);
+  if (saved && (!S.pv || S.pv.key !== key)) S.pv = { key, data: saved.data, at: saved.at };
+  S.ui.pvLoading = true; render();
+  const [from, to] = pvRange(p);
+  try {
+    const d = await adminCall('profitView', { from: from.toISOString(), to: to.toISOString(), storeIds: S.ui.reportStore === 'all' ? [] : [S.ui.reportStore], fresh: fresh === true || undefined });
+    S.pv = { key, data: d, at: nowISO() }; vcPut(key, d);
+  } catch (e) { if (!S.pv || S.pv.key !== key) S.ui.pvErr = e.message; }
+  S.ui.pvLoading = false; render();
+}
+async function loadJobs(fresh) {
+  if (!S.vc) await vcLoad();
+  const saved = vcGet('jobs');
+  if (saved && !S.jobs) S.jobs = { data: saved.data, at: saved.at };
+  S.ui.jobsLoading = true; render();
+  try { const d = await adminCall('jobs', { fresh: fresh === true || undefined }); S.jobs = { data: d, at: nowISO() }; vcPut('jobs', d); }
+  catch (e) { if (!S.jobs) S.ui.jobsErr = e.message; }
+  S.ui.jobsLoading = false; render();
+}
+function pvBody(kind) {
+  if (!can('VIEW_COST_PROFIT')) return '<div class="card empty">Only the owner and managers can see profit and costs.</div>';
+  const key = 'pv|' + (S.ui.pvP || '3m') + '|' + S.ui.reportStore;
+  if ((!S.pv || S.pv.key !== key) && !S.ui.pvLoading) setTimeout(() => loadPV(), 0);
+  const d = S.pv && S.pv.key === key ? S.pv.data : null;
+  const head = `<div class="row between" style="flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem"><div class="seg">${PV_PERIODS.map((x) => `<button class="${(S.ui.pvP || '3m') === x[0] ? 'on' : ''}" data-act="pv-p" data-p="${x[0]}">${x[1]}</button>`).join('')}</div>${freshLine(S.pv && S.pv.at, S.ui.pvLoading)}</div>`;
+  if (!d) return head + `<div class="card empty">${S.ui.pvLoading ? '<span class="spin"></span> Loading…' : esc(S.ui.pvErr || 'Needs internet.')}</div>`;
+  const cats = Array.from(new Set(d.products.map((x) => x.category).concat(d.stock.map((x) => x.category)))).sort();
+  const fc = S.ui.pvCat || '', q = (S.ui.pvQ || '').toLowerCase();
+  const filt = `<div class="m-filters"><div class="searchbox">${icon('search')}<input id="pv-q" type="text" placeholder="Search product" value="${esc(S.ui.pvQ || '')}" data-input="pv-q"></div>
+    <select data-input="pv-cat"><option value="">All categories</option>${cats.map((c) => `<option ${c === fc ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>`;
+  const keep = (x) => (!fc || x.category === fc) && (!q || String(x.name).toLowerCase().indexOf(q) >= 0);
+  if (kind === 'products') {
+    const ms = d.months.slice(-6);
+    const list = d.products.filter(keep);
+    const tot = list.reduce((a, x) => { a.r += x.revenueUSD; a.c += x.costUSD; a.p += x.profitUSD; return a; }, { r: 0, c: 0, p: 0 });
+    return head + filt + `<div class="kpis"><div class="kpi"><div class="k">Sales</div><div class="v">${fmtUSD(tot.r)}</div></div><div class="kpi"><div class="k">Cost of goods</div><div class="v">${fmtUSD(tot.c)}</div></div><div class="kpi"><div class="k">Profit on goods</div><div class="v">${fmtUSD(tot.p)}</div><div class="s">${tot.r ? Math.round(tot.p / tot.r * 100) : 0}% margin</div></div></div>
+      <div class="card table-wrap" style="margin-top:.8rem"><table class="pv"><thead><tr><th>Product</th>${ms.map((m) => `<th class="right">${new Date(m + '-15').toLocaleDateString('en-GB', { month: 'short' })}</th>`).join('')}<th class="right">Sold</th><th class="right">Profit</th></tr></thead><tbody>
+      ${list.slice(0, 150).map((x) => `<tr><td><b>${esc(x.name)}</b><div class="muted small">${esc(x.category)} · ${fmtQty(x.qty)} sold</div></td>${ms.map((m) => { const v = x.months[m]; return `<td class="right num">${v ? fmtUSD(v.profitUSD) : '<span class="muted">—</span>'}</td>`; }).join('')}
+        <td class="right num">${fmtUSD(x.revenueUSD)}</td><td class="right num"><b class="${x.profitUSD < 0 ? 'neg' : ''}">${fmtUSD(x.profitUSD)}</b></td></tr>`).join('') || `<tr><td colspan="${ms.length + 3}" class="empty">No sales</td></tr>`}</tbody></table></div>
+      <p class="muted small">Profit per product per month = what it sold for minus what those items cost you (landed cost). Monthly columns show profit.</p>`;
+  }
+  if (kind === 'categories') {
+    const list = d.categories.filter((x) => !fc || x.name === fc);
+    return head + `<div class="card table-wrap"><table class="pv"><thead><tr><th>Category</th><th class="right">Bought (cost)</th><th class="right">Sold for</th><th class="right">Cost of sold</th><th class="right">Profit</th><th class="right">Stock now (cost)</th></tr></thead><tbody>
+      ${list.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="muted small">${fmtQty(x.qtyBought)} bought · ${fmtQty(x.qtySold)} sold</div></td><td class="right num">${fmtUSD(x.boughtCostUSD)}</td><td class="right num">${fmtUSD(x.revenueUSD)}</td><td class="right num">${fmtUSD(x.soldCostUSD)}</td><td class="right num"><b>${fmtUSD(x.profitUSD)}</b></td><td class="right num">${fmtUSD(x.stockCostUSD)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">Nothing yet</td></tr>'}
+      </tbody></table></div><p class="muted small">Bought = deliveries received in the period, including their share of transport, clearing and customs.</p>`;
+  }
+  const st = d.stock.filter(keep);
+  const t = st.reduce((a, x) => { a.c += x.costUSD; a.s += x.sellUSD; a.p += x.profitUSD; return a; }, { c: 0, s: 0, p: 0 });
+  return head + filt + `<div class="kpis"><div class="kpi"><div class="k">Stock at cost</div><div class="v">${fmtUSD(t.c)}</div></div><div class="kpi"><div class="k">If all sold</div><div class="v">${fmtUSD(t.s)}</div></div><div class="kpi good"><div class="k">Expected profit</div><div class="v">${fmtUSD(t.p)}</div></div></div>
+    <div class="card table-wrap" style="margin-top:.8rem"><table class="pv"><thead><tr><th>Product</th><th class="right">In stock</th><th class="right">Cost</th><th class="right">Selling value</th><th class="right">Expected profit</th></tr></thead><tbody>
+    ${st.slice(0, 200).map((x) => `<tr><td><b>${esc(x.name)}</b><div class="muted small">${esc(x.category)}${x.noCost ? ' · <span class="badge warn">no cost price</span>' : ''}</div></td><td class="right num">${fmtQty(x.qty)}</td><td class="right num">${fmtUSD(x.costUSD)}</td><td class="right num">${fmtUSD(x.sellUSD)}</td><td class="right num"><b>${fmtUSD(x.profitUSD)}</b></td></tr>`).join('') || '<tr><td colspan="5" class="empty">No stock</td></tr>'}
+    </tbody></table></div>`;
+}
+function jobsBody() {
+  if ((!S.jobs) && !S.ui.jobsLoading) setTimeout(() => loadJobs(), 0);
+  const d = S.jobs && S.jobs.data;
+  if (!d) return `<div class="card empty">${S.ui.jobsLoading ? '<span class="spin"></span> Loading…' : esc(S.ui.jobsErr || 'Needs internet.')}</div>`;
+  return `<div class="row between" style="margin-bottom:.6rem"><span class="muted small">Custom work: what each invoice brought in, what it cost, the profit.</span>${freshLine(S.jobs.at, S.ui.jobsLoading)}</div>
+    <div class="card table-wrap"><table class="pv"><thead><tr><th>Job</th><th class="right">Agreed</th><th class="right">Received</th><th class="right">Spent</th>${can('VIEW_COST_PROFIT') ? '<th class="right">Profit so far</th>' : ''}</tr></thead><tbody>
+    ${d.jobs.map((j) => `<tr data-act="job-open" data-id="${esc(j.ContractID)}" style="cursor:pointer"><td><b>${esc(j.Title)}</b><div class="muted small">${esc(j.InvoiceNo)} · ${esc(j.CustomerName)} · ${esc(CON_LABEL[j.Status] || j.Status)}</div></td>
+      <td class="right num">${fmtCur(j.Total, j.Currency)}</td><td class="right num">${fmtCur(j.Paid, j.Currency)}</td><td class="right num">${fmtCur(j.Spent, j.Currency)}</td>
+      ${can('VIEW_COST_PROFIT') ? `<td class="right num"><b class="${j.ProfitSoFar < 0 ? 'neg' : ''}">${fmtCur(j.ProfitSoFar, j.Currency)}</b></td>` : ''}</tr>`).join('') || '<tr><td colspan="5" class="empty">No invoices yet</td></tr>'}
+    </tbody></table></div>`;
+}
+
+/* =====================================================================
+ * Owner settings: currencies, tax, home country code
+ * ===================================================================== */
+const V22_KEYS = ['CurrencyMode', 'MainCurrency', 'MainSymbol', 'SecondCurrency', 'SecondSymbol', 'TaxOn', 'TaxName', 'TaxRate', 'TaxInclusive', 'TaxTIN', 'HomeCountryCode'];
+const CUR_PRESETS = [['USD', '$'], ['LRD', 'L$'], ['GHS', 'GH₵'], ['NGN', '₦'], ['SLE', 'Le'], ['GNF', 'FG'], ['XOF', 'CFA'], ['GMD', 'D'], ['EUR', '€'], ['GBP', '£'], ['CNY', '¥'], ['KES', 'KSh'], ['ZAR', 'R']];
+function setv(k) { const r = (S.admin && S.admin.settings || []).find((x) => x.Key === k); return r ? r.Value : setting(k); }
+function currencyCard() {
+  const own = isOwner();
+  const two = String(setv('CurrencyMode') || 'TWO').toUpperCase() !== 'ONE';
+  const dis = own ? '' : 'disabled';
+  return `<div class="card" style="margin-top:1rem"><h3>Currencies ${helpBtn('currency')}</h3>
+    <form data-form="cur-save"><div class="seg" style="margin-bottom:.6rem"><label><input type="radio" name="mode" value="TWO" ${two ? 'checked' : ''} ${dis}> Two currencies</label><label><input type="radio" name="mode" value="ONE" ${two ? '' : 'checked'} ${dis}> One currency</label></div>
+    <div class="grid2"><div class="field"><label>Main currency (code · symbol)</label><div class="row" style="gap:.3rem"><input name="mc" list="cur-codes" value="${esc(setv('MainCurrency') || 'USD')}" maxlength="4" style="width:90px" ${dis}><input name="ms" value="${esc(setv('MainSymbol') || '$')}" maxlength="4" style="width:80px" ${dis}></div></div>
+      <div class="field"><label>Second currency (code · symbol)</label><div class="row" style="gap:.3rem"><input name="sc" list="cur-codes" value="${esc(setv('SecondCurrency') || 'LRD')}" maxlength="4" style="width:90px" ${dis}><input name="ss" value="${esc(setv('SecondSymbol') || 'L$')}" maxlength="4" style="width:80px" ${dis}></div></div></div>
+    <div class="field"><label>Country code for phone numbers</label><input name="hc" value="${esc(setv('HomeCountryCode') || '+231')}" maxlength="5" style="width:90px" ${dis}><div class="muted small">Local numbers like 0777… get this code. Numbers starting with + or 00 (foreign suppliers) keep their own.</div></div>
+    <datalist id="cur-codes">${CUR_PRESETS.map((c) => `<option value="${c[0]}">${c[1]}</option>`).join('')}</datalist>
+    <p class="muted small">One currency hides every second-currency amount and the exchange rate. Your records don't move: existing amounts stay as they were saved.${own ? '' : ' Only the owner can change this.'}</p>
+    ${own ? '<button class="btn primary" type="submit">Save currencies</button>' : ''}</form></div>`;
+}
+function taxCard() {
+  const own = isOwner(); const dis = own ? '' : 'disabled';
+  const on = bool(setv('TaxOn')); const incl = setv('TaxInclusive') === undefined || setv('TaxInclusive') === '' ? true : bool(setv('TaxInclusive'));
+  return `<div class="card" style="margin-top:1rem"><h3>Tax ${helpBtn('tax')}</h3>
+    <form data-form="tax-save"><label class="check"><input type="checkbox" name="on" ${on ? 'checked' : ''} ${dis}> Charge tax on sales</label>
+    <div class="grid2"><div class="field"><label>Name on receipts</label><input name="name" value="${esc(setv('TaxName') || 'GST')}" ${dis}></div>
+      <div class="field"><label>Rate (%)</label><input name="rate" type="number" step="any" min="0" max="50" value="${esc(setv('TaxRate') === undefined ? 10 : setv('TaxRate'))}" ${dis}></div></div>
+    <div class="field"><label>How</label><div class="seg"><label><input type="radio" name="incl" value="1" ${incl ? 'checked' : ''} ${dis}> Prices already include it</label><label><input type="radio" name="incl" value="0" ${incl ? '' : 'checked'} ${dis}> Add it on top at the till</label></div></div>
+    <div class="field"><label>Your tax number (TIN)</label><input name="tin" value="${esc(setv('TaxTIN') || '')}" ${dis}></div>
+    <p class="muted small">Not sure? Keep “prices already include it”: your prices stay the same and the receipt shows how much of it is tax. Reports show the tax collected each month.</p>
+    ${own ? '<button class="btn primary" type="submit">Save tax</button>' : ''}</form></div>`;
+}
+
+/* =====================================================================
+ * Help: a short briefing on each screen, glossary
+ * ===================================================================== */
+const HELP = {
+  home: ['Home', 'Your business at a glance. Pick a period at the top (or any day). Each card compares with the period before: green arrow = better, red = worse. Tap a card in “Needs attention” to go straight there.'],
+  pos: ['Sell', 'Tap products to add them, then Review sale → Take payment. Choose how the customer pays; for mobile money type the transaction ID. Works without internet — the sale is sent when you are back online.'],
+  stock: ['Stock', 'What you have now in this shop. Tap a product to see its card, adjust the count, or see its history. Receive stock records a delivery from a supplier.'],
+  money: ['Money', 'Expenses (money out) and other income (money in that is not a sale). Sales are counted by themselves — don\'t add them here. Invoice payments are added automatically.'],
+  customers: ['Customers & credit', 'People who buy on credit or get invoices. Call, SMS or WhatsApp them from here. Remove a customer added by mistake with the bin: if they have history they are hidden, not deleted.'],
+  contracts: ['Quotes & invoices', 'For custom work: write a quotation, turn it into an invoice when accepted, record each payment until it is paid. Link your costs to the invoice to see the job\'s profit.'],
+  receipts: ['Receipts', 'Reprint or share a receipt, find older ones, or correct a mistake (void a sale).'],
+  reports: ['Reports', 'Sales, costs and profit for any period and shop. Products shows profit per product per month; Categories shows what you bought and sold; Stock value shows the profit still on your shelves; Jobs shows custom work.'],
+  suppliers: ['Suppliers', 'Everyone you buy from. Each delivery keeps your note and the cost of every item, so you can compare prices later. Pay a supplier to lower what you owe.'],
+  intake: ['Receiving stock', 'Add each item with its quantity and the cost per unit you paid the supplier. Add transport, shipping, clearing or customs as extra costs: they are shared over the items (heavy goods by weight, customs by value) so each item\'s real cost — the landed cost — is right.'],
+  job: ['Job profit', 'Agreed is the invoice total. Received is what the customer has paid. Spent is the costs you saved with “For a job”. Profit so far = received − spent.'],
+  currency: ['Currencies', 'Use one currency or two. With two, the till and reports show both and use the exchange rate. Codes and symbols are yours, e.g. GHS · GH₵.'],
+  tax: ['Tax', 'If you pay a sales tax to the government (e.g. GST), switch it on. “Prices include it” keeps your prices; “add on top” adds the tax at the till.'],
+  sync: ['Sync & device', 'Everything you record is kept on this phone first and sent to the server when there is internet. This screen shows what is waiting, the speed check, your PIN and the colours of this phone.']
+};
+const GLOSSARY = [
+  ['Cost price', 'What one item cost you to buy.'], ['Landed cost', 'Cost price plus its share of transport, shipping, clearing and customs — the real cost of the item on your shelf.'],
+  ['Selling price', 'What the customer pays for one item.'], ['Profit (gross)', 'Selling price minus cost price, for the items sold.'],
+  ['Profit (net)', 'Gross profit minus expenses, plus other income. Loans and owner money are left out.'], ['Expected profit', 'The profit you would make if all the stock now on the shelves sold at today\'s prices.'],
+  ['Expense', 'Money out for running the business: rent, fuel, salaries, repairs…'], ['Other income', 'Money in that is not a sale of stock: alterations, delivery fees…'],
+  ['Credit', 'Goods given now, paid later. The customer\'s balance shows what they owe.'], ['Balance', 'What is still owed: by a customer, on an invoice, or to a supplier.'],
+  ['Quotation', 'A price offer for custom work, before the customer agrees.'], ['Invoice', 'The bill once the customer agrees. Payments are recorded against it until it is paid.'],
+  ['Deposit', 'The part paid before work starts.'], ['Brought forward', 'The money left at the end of last month, carried into this month\'s cash book.'],
+  ['Cash book', 'Money in and out per pot (cash, mobile money, bank) for the month.'], ['Discount limit', 'The largest discount staff may give without a manager\'s reason.'],
+  ['Payment fee', 'The extra a customer pays to cover the mobile-money fee. 0% for merchant accounts.'], ['Tax', 'Sales tax for the government, e.g. GST. Either inside your prices or added on top.'],
+  ['Exchange rate', 'How many of the second currency for one of the main currency, e.g. 1 USD = 192 LRD.'], ['Sync', 'Sending what this phone recorded to the server, and getting the latest prices, stock and settings back.'],
+  ['Stock value', 'What the stock on the shelves cost you (and what it would sell for).'], ['Void', 'Cancelling a finished sale: stock goes back, totals and credit are corrected, the record stays with the reason.']
+];
+function helpBtn(k) { return HELP[k] ? `<button class="qm big" data-act="help" data-k="${k}" aria-label="Help: what is this screen?">?</button>` : ''; }
+function helpModal() {
+  const h = HELP[S.ui.helpK] || ['Help', ''];
+  return `<div class="modal-head"><h2>${esc(h[0])}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+    <p>${esc(h[1])}</p><button class="btn block ghost" data-act="go-help">${icon('book', 'sm')} Glossary — what each word means</button>`;
+}
+function viewHelp() {
+  const q = (S.ui.helpQ || '').toLowerCase();
+  return `<div class="page-head"><div><h2>Help</h2><div class="sub">What each screen is for, and what the words mean</div></div></div>
+    <div class="card"><h3>Screens</h3>${Object.keys(HELP).map((k) => `<details class="help-d"><summary><b>${esc(HELP[k][0])}</b></summary><p>${esc(HELP[k][1])}</p></details>`).join('')}</div>
+    <div class="card" style="margin-top:1rem"><h3>Glossary</h3><div class="searchbox" style="max-width:340px;margin-bottom:.6rem">${icon('search')}<input id="help-q" type="text" placeholder="Find a word" value="${esc(S.ui.helpQ || '')}" data-input="help-q"></div>
+      <dl class="gloss">${GLOSSARY.filter((g) => !q || (g[0] + ' ' + g[1]).toLowerCase().indexOf(q) >= 0).map((g) => `<dt>${esc(g[0])}</dt><dd>${esc(g[1])}</dd>`).join('')}</dl></div>
+    <div class="card" style="margin-top:1rem"><h3>How money flows</h3>
+      <div class="flow"><div class="fl-in"><b>Money comes in</b><span>Till sales</span><span>Invoice payments</span><span>Other income</span><span>Credit paid back</span></div><div class="fl-arrow">→</div>
+        <div class="fl-mid"><b>Cash book</b><span>Cash</span><span>Mobile money</span><span>Bank</span></div><div class="fl-arrow">→</div>
+        <div class="fl-out"><b>Money goes out</b><span>Expenses</span><span>Supplier payments</span><span>Import costs</span></div></div>
+      <p class="muted small">See it in Money (cash book) and in Reports. Profit = sales − cost of the goods sold − expenses + other income.</p></div>`;
+}
+
+/* =====================================================================
+ * Actions, forms and inputs
+ * ===================================================================== */
+Object.assign(ACT, {
+  'speed-clear': () => { S.speedLog = []; try { localStorage.removeItem(lsKey('sm-speed')); } catch (e) { /* ignore */ } render(); },
+  'home-p': (el) => { S.ui.homeP = el.dataset.p; S.ui.homeDay = ''; render(); return loadHome(); },
+  'home-reload': () => loadHome(true),
+  'home-expense': () => { S.ui.moneyTab = 'expense'; showModal(moneyNewModal); },
+  'home-invoice': () => { S.view = 'contracts'; render(); ACT['con-new']({ dataset: { k: 'invoice' } }); },
+  'day-receipts': () => { S.view = 'receipts'; S.ui.salesFrom = S.ui.homeDay; render(); return ACT['sales-day'](); },
+  'sales-day': async () => {
+    const day = S.ui.salesFrom || new Date().toISOString().slice(0, 10);
+    S.ui.salesLoading = true; render();
+    try {
+      const from = new Date(day + 'T00:00:00'), to = new Date(from.getTime() + 864e5);
+      const r = await adminCall('salesList', { from: from.toISOString(), to: to.toISOString(), storeId: store().StoreID === 'HQ' ? undefined : store().StoreID, limit: 300 });
+      S.ui.salesFound = r.sales;
+    } catch (e) { toast(e.message, 'bad'); }
+    S.ui.salesLoading = false; render();
+  },
+  qm: (el) => toast(el.dataset.t, 'ok'),
+  help: (el) => { S.ui.helpK = el.dataset.k; showModal(helpModal); },
+  'go-help': () => { closeModal(); S.view = 'help'; render(); },
+  'set-accent': (el) => { try { localStorage.setItem(lsKey('sm-accent'), el.dataset.c); } catch (e) { /* ignore */ } render(); },
+  'set-look': (el) => { try { localStorage.setItem(lsKey('sm-look'), el.dataset.l); } catch (e) { /* ignore */ } render(); },
+  'pick-contact': async (el) => {
+    try {
+      const got = await navigator.contacts.select(['name', 'tel'], { multiple: false });
+      const c = got && got[0];
+      if (c) fillContact(el.dataset.f, { name: (c.name || [])[0] || '', phone: (c.tel || [])[0] || '' });
+    } catch (e) { toast('Could not open your contacts: ' + e.message, 'bad'); }
+  },
+  'cust-remove': (el) => { S.ui.crmId = el.dataset.id; showModal(customerRemoveModal); },
+  'cust-hidden': async () => {
+    try {
+      const r = await adminCall('hiddenCustomers', {});
+      S.ui.hidden = r.customers;
+      showModal(() => `<div class="modal-head"><h2>Hidden ${esc(lc(L('customers')))}</h2><button class="btn ghost icon" data-act="close">${icon('x')}</button></div>
+        ${(S.ui.hidden || []).map((c) => `<div class="list-item"><span class="grow"><b>${esc(c.Name)}</b><div class="muted small">${esc(c.Phone || '')}</div></span><button class="btn sm" data-act="cust-restore" data-id="${esc(c.CustomerID)}">Bring back</button></div>`).join('') || '<div class="empty">None hidden.</div>'}`);
+    } catch (e) { toast(e.message, 'bad'); }
+  },
+  'cust-restore': async (el) => {
+    try { await adminCall('customerRemove', { customerId: el.dataset.id, mode: 'restore' }); closeModal(); toast('Back in the list', 'ok'); await sync(false); render(); }
+    catch (e) { toast(e.message, 'bad'); }
+  },
+  'sup-reload': () => loadSuppliers(true),
+  'sup-open': (el, e) => { if (e && e.target.closest('a')) return; S.ui.supId = el.dataset.id; render(); window.scrollTo(0, 0); },
+  'sup-back': () => { S.ui.supId = null; render(); },
+  'sup-new': () => showModal(() => supplierForm()),
+  'sup-edit': (el) => showModal(() => supplierForm((S.sup && S.sup.suppliers || []).find((x) => x.SupplierID === el.dataset.id))),
+  'sup-pay': (el) => { S.ui.supPay = el.dataset.id; showModal(supPayModal); },
+  'in-extra-add': () => { const it = S.ui.intake; it.extras.push({ k: 'x' + Date.now(), name: it.extras.length ? 'Clearing' : 'Shipping', amount: '', currency: it.currency, split: it.extras.length ? 'value' : 'weight', pot: 'cash' }); refreshModal(); },
+  'in-extra-del': (el) => { S.ui.intake.extras.splice(+el.dataset.k, 1); refreshModal(); },
+  intake: () => { lines = [{ productId: (S.snap.products[0] || {}).ProductID, qty: '', unitCost: '' }]; S.ui.intake = { currency: 'USD', extras: [] }; showModal(intakeModal, true); },
+  'job-expense': (el) => { S.ui.moneyTab = 'expense'; S.ui.jobPre = el.dataset.id; showModal(moneyNewModal); setTimeout(() => { const s = document.querySelector('#modal select[name=jobId]'); if (s) s.value = S.ui.jobPre; }, 0); },
+  'job-open': (el) => { S.view = 'contracts'; S.ui.conId = el.dataset.id; render(); },
+  'rep-view': (el) => { S.ui.repView = el.dataset.v; render(); },
+  'pv-p': (el) => { S.ui.pvP = el.dataset.p; S.pv = null; render(); return loadPV(); },
+  'rep-load': () => { if ((S.ui.repView || 'overview') === 'jobs') return loadJobs(true); if ((S.ui.repView || 'overview') !== 'overview') return loadPV(true); return loadReport(true); },
+  'con-load': () => loadContracts(true),
+  'con-cust-pick': (el) => {
+    const c = customers().find((x) => x.CustomerID === el.dataset.id); const f = $('#con-form');
+    if (!c || !f) return;
+    f.customerName.value = c.Name; if (f.customerPhone && !f.customerPhone.value) f.customerPhone.value = c.Phone || '';
+    if (f.customerEmail && !f.customerEmail.value) f.customerEmail.value = c.Email || '';
+    const b = $('#con-cust-sug'); if (b) b.innerHTML = '';
+    readConForm();
+  },
+  'sales-today': async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    S.ui.salesQ = ''; S.ui.salesFrom = day;
+    const key = 'sales|' + day + '|' + store().StoreID;
+    if (!S.vc) await vcLoad();
+    const saved = vcGet(key); if (saved) { S.ui.salesFound = saved.data; S.ui.salesAt = saved.at; }
+    if (!navigator.onLine) { render(); toast('Offline — showing the last saved list', 'bad'); return; }
+    S.ui.salesLoading = !saved; render();
+    try {
+      const r = await adminCall('salesList', { from: new Date(new Date().toDateString()).toISOString(), storeId: store().StoreID === 'HQ' ? undefined : store().StoreID });
+      S.ui.salesFound = r.sales; S.ui.salesAt = nowISO(); vcPut(key, r.sales);
+    } catch (e) { toast(e.message, 'bad'); }
+    S.ui.salesLoading = false; render();
+  }
+});
+ACT['crm-do'] = async (el) => {
+  const f = $('#crm-form');
+  try {
+    const r = await adminCall('customerRemove', { customerId: S.ui.crmId, reason: f.why.value, mode: el.dataset.m });
+    closeModal(); toast(r.result === 'deleted' ? 'Deleted' : 'Hidden — history kept. Bring it back from “Hidden”.', 'ok');
+    await sync(false); render();
+  } catch (e) { toast(e.message, 'bad'); }
+};
+Object.assign(FORMS, {
+  supplier: async (f) => {
+    const body = { name: f.name.value.trim(), contactPerson: f.contactPerson.value.trim(), phone: normPhone(f.phone.value), address: f.address.value.trim(), notes: f.notes.value.trim() };
+    if (f.dataset.id) body.supplierId = f.dataset.id;
+    try { await adminCall('upsertSupplier', body); closeModal(); toast('Supplier saved', 'ok'); await sync(false); await loadSuppliers(true); }
+    catch (e) { toast(e.message, 'bad'); }
+  },
+  'sup-pay': (f) => {
+    const amt = num(f.amount.value); if (!(amt > 0)) { toast('Enter an amount', 'bad'); return; }
+    const pot = f.querySelector('input[name=pot]:checked');
+    enqueue('supplierPayment', { supplierId: S.ui.supPay, currency: f.currency.value, amount: amt, note: f.note.value.trim(), pot: pot ? pot.value : 'cash' });
+    const s = S.sup && S.sup.suppliers.find((x) => x.SupplierID === S.ui.supPay); if (s) s.balanceUSD = r2(s.balanceUSD - toUSD(amt, f.currency.value));
+    closeModal(); toast('Payment saved', 'ok'); render();
+  },
+  intake: (f) => {
+    const it = S.ui.intake || { extras: [] };
+    const cur = f.currency.value;
+    const ls = lines.filter((l) => l.productId && num(l.qty) > 0);
+    if (!ls.length) { toast('Add at least one item with a quantity', 'bad'); return; }
+    const extras = (it.extras || []).filter((x) => num(x.amount) > 0);
+    if (extras.some((x) => x.split === 'weight') && ls.some((l) => !(num(l.weight !== undefined ? l.weight : (productById(l.productId) || {}).WeightKg) > 0)) &&
+      !confirm('Some items have no weight. Their share of the weight-based costs will be worked out by value instead. Continue?')) return;
+    ls.forEach((l) => { if (l.weight === undefined) l.weight = num((productById(l.productId) || {}).WeightKg); });
+    const shares = landedShares(ls, extras, cur);
+    const items = ls.map((l, i) => ({ productId: l.productId, qty: num(l.qty), unitCost: num(l.unitCost), extra: r2(shares[i] * 10000) / 10000 || undefined }));
+    enqueue('stockIntake', { supplierId: f.supplierId.value || undefined, invoiceNo: f.invoiceNo.value.trim(), currency: cur, items, paidAmount: num(f.paid.value),
+      note: f.note ? f.note.value.trim() : '', extras: extras.map((x) => ({ name: x.name || 'Extra cost', amount: num(x.amount), currency: x.currency, split: x.split, pot: x.pot === 'unpaid' ? 'cash' : x.pot, paid: x.pot !== 'unpaid' })) });
+    S.ui.intake = null; S.sup = null; S.ui.supTried = false;
+    closeModal(); toast('Delivery saved' + (extras.length ? ' with landed costs' : ''), 'ok'); render();
+  },
+  'cur-save': async (f) => {
+    const mode = f.querySelector('input[name=mode]:checked').value;
+    if (mode === 'ONE' && curTwo() && !confirm('Use one currency only? Amounts in ' + curName('LRD') + ' and the exchange rate will be hidden. Your records stay as they are.')) return;
+    if (f.mc.value.trim().toUpperCase() !== curName('USD') && !confirm('Change the main currency to ' + f.mc.value.trim().toUpperCase() + '? Old amounts keep their numbers but will show with the new name.')) return;
+    try {
+      await adminCall('updateSettings', { settings: { CurrencyMode: mode, MainCurrency: f.mc.value, MainSymbol: f.ms.value, SecondCurrency: f.sc.value, SecondSymbol: f.ss.value, HomeCountryCode: f.hc.value } });
+      toast('Currencies saved — other phones get them at their next sync', 'ok'); await sync(false); S.admin = null; await loadAdmin();
+    } catch (e) { toast(e.message, 'bad'); }
+  },
+  'tax-save': async (f) => {
+    try {
+      await adminCall('updateSettings', { settings: { TaxOn: f.on.checked, TaxName: f.name.value, TaxRate: num(f.rate.value), TaxInclusive: f.querySelector('input[name=incl]:checked').value === '1', TaxTIN: f.tin.value } });
+      toast('Tax saved', 'ok'); await sync(false); S.admin = null; await loadAdmin();
+    } catch (e) { toast(e.message, 'bad'); }
+  }
+});
+const _custForm0 = FORMS.customer;
+FORMS.customer = (f) => { if (f.phone) f.phone.value = normPhone(f.phone.value); return _custForm0(f); };
+
+document.addEventListener('change', (e) => {
+  const el = e.target; const k = el.dataset && el.dataset.input;
+  if (!k) return;
+  if (k === 'home-store') { S.ui.homeStore = el.value; render(); loadHome(); }
+  if (k === 'home-day') { S.ui.homeDay = el.value; S.ui.homeP = el.value ? 'day' : 'today'; if (S.view !== 'home') S.view = 'home'; render(); loadHome(); }
+  if (k === 'pv-cat') { S.ui.pvCat = el.value; render(); }
+  if (k === 'in-cur') { S.ui.intake.currency = el.value; refreshModal(); }
+  if (k === 'ex') { const x = S.ui.intake.extras[+el.dataset.k]; if (x) { x[el.dataset.f] = el.value; if (el.dataset.f !== 'name') refreshModal(); } }
+  if (k === 'line' && modalFn === intakeModal) refreshModal();
+  if (k === 'con-unit') {
+    const i = +el.dataset.i;
+    if (el.value === '__other') { const v = prompt('Unit (what you count in), e.g. cartons'); readConForm(); S.ui.conEdit.items[i].unit = v ? v.trim().slice(0, 20) : ''; render(); }
+  }
+  if (k === 'm-catpick') { const w = $('#ci-warn'); if (w) w.hidden = !CONTRACT_INCOME.test(el.value); }
+  if (k === 'vcf' && el.files && el.files[0]) {
+    const sel = el.dataset.f; const fr = new FileReader();
+    fr.onload = () => { const got = parseVcf(fr.result); if (got.length) fillContact(sel, got[0]); else toast('No contact found in that file', 'bad'); };
+    fr.readAsText(el.files[0]);
+  }
+});
+document.addEventListener('input', (e) => {
+  const el = e.target; const k = el.dataset && el.dataset.input;
+  if (!k) return;
+  if (k === 'in-f') { S.ui.intake[el.dataset.k] = el.value; }
+  if (k === 'ml') { const l = mLines()[+el.dataset.i]; if (l) { l[el.dataset.f] = el.value; const tb = $('#ml-tot'); if (tb) { const tot = mLinesTotal(mLines()); tb.innerHTML = mLines().length > 1 && tot ? 'Total: <b>' + tot + '</b>' : ''; } } }
+  if (k === 'ex' && el.dataset.f === 'amount') { const x = S.ui.intake.extras[+el.dataset.k]; if (x) x.amount = el.value; }
+  if (k === 'ex-man') { const l = lines[+el.dataset.i]; if (l) { l.manual = l.manual || {}; l.manual[el.dataset.k] = el.value; } }
+  if (k === 'sup-q') { S.ui.supQ = el.value; render(); }
+  if (k === 'pv-q') { S.ui.pvQ = el.value; render(); }
+  if (k === 'help-q') { S.ui.helpQ = el.value; render(); }
+  if (k === 'phone-check') { const h = el.parentNode.querySelector('.ph-hint'); if (h) h.textContent = phoneHint(el.value); }
+  if (k === 'con-cust') { const b = $('#con-cust-sug'); if (b) b.innerHTML = conCustSuggest(el.value); }
+});
+document.addEventListener('focusin', (e) => {
+  const el = e.target;
+  if (el && el.dataset && el.dataset.input === 'con-cust') { const b = $('#con-cust-sug'); if (b) b.innerHTML = conCustSuggest(el.value); }
+});
+
+/** New records reached the server: screens built from server figures load again (the saved copy stays on screen meanwhile). */
+function afterPush() {
+  S.ui.supTried = false;
+  if (S.view === 'suppliers') loadSuppliers(); else S.sup = null;
+  if (S.view === 'home') loadHome(); else if (S.home) S.home = Object.assign({}, S.home, { key: '' });
+  S.pv = null; S.jobs = null;
+}
+
+/* prefetch: after the first sync of a session, load Home, today's report and the invoice list in the background */
+let prefetched = '';
+function prefetch() {
+  if (!S.session || !S.session.token || !navigator.onLine || prefetched === S.session.token) return;
+  prefetched = S.session.token;
+  const jobs = [];
+  if (canAny('REPORTS_STORE', 'REPORTS_ALL') && S.view !== 'home') jobs.push(() => loadHomeQuiet());
+  if (feature('Contracts') && can('CONTRACT_MANAGE') && !S.contracts) jobs.push(() => loadContractsQuiet());
+  let i = 0;
+  const next = () => { if (i < jobs.length) Promise.resolve(jobs[i++]()).catch(() => {}).then(() => setTimeout(next, 800)); };
+  setTimeout(next, 1500);
+}
+async function loadHomeQuiet() {
+  const key = homeKey();
+  const [from, to, pf, pt] = homeRange(S.ui.homeP || 'today', S.ui.homeDay);
+  const d = await adminCall('dashboard', { from: from.toISOString(), to: to.toISOString(), prevFrom: pf.toISOString(), prevTo: pt.toISOString(), storeIds: homeStoreIds() });
+  S.home = { key, data: d, at: nowISO() }; vcPut(key, d);
+  if (S.view === 'home') render();
+}
+async function loadContractsQuiet() {
+  const r = await adminCall('contractList', {});
+  S.contracts = r.contracts; S.ui.conAt = nowISO(); vcPut('contracts', r.contracts);
+  if (S.view === 'contracts') render();
+}
+
+
+/* =====================================================================
+ * Till: tax and payment fees
+ * ===================================================================== */
+function cartTotals() {
+  const sub = S.cart.lines.reduce((t, l) => t + lineUSD(l), 0);
+  const disc = Math.min(num(S.cart.discountUSD), sub);
+  const total = Math.max(0, sub - disc);
+  const tx = taxOf(total);
+  const due = total + (tx.mode === 'EXCL' ? tx.usd : 0);
+  return { sub, disc, total, totalLRD: total * rate(), tax: tx.usd, taxMode: tx.mode, due, dueLRD: due * rate() };
+}
+/** Paid so far: a payment with a fee (e.g. MoMo 2%) covers amount ÷ 1.02 of the sale; the rest is the fee. */
+function coPaid() {
+  const t = cartTotals();
+  let paidUSD = 0, feeUSD = 0;
+  (co ? co.tenders : []).forEach((x) => { const usd = toUSD(x.amount, x.currency); const cover = usd / feeMul(x.method); paidUSD += cover; feeUSD += usd - cover; });
+  return { t, paidUSD, feeUSD, remainUSD: t.due - paidUSD };
+}
+function dueBlock(t) {
+  const tc = taxCfg();
+  return `<div class="due"><div class="usd">${fmtUSD(t.due)}</div>${curTwo() ? `<div class="lrd">${fmtLRD(t.dueLRD)} · rate ${rate()}</div>` : ''}
+    ${t.tax ? `<div class="muted small">${t.taxMode === 'EXCL' ? esc(tc.name || 'Tax') + ' ' + num(tc.rate) + '% added: ' + fmtUSD(t.tax) + ' (goods ' + fmtUSD(t.total) + ')' : 'includes ' + esc(tc.name || 'tax') + ' ' + num(tc.rate) + '%: ' + fmtUSD(t.tax)}</div>` : ''}</div>`;
+}
+function feeNote(m, remainUSD) {
+  const p = feePct(m[0]);
+  if (!p || !(remainUSD > 0)) return '';
+  const feeU = remainUSD * p / 100;
+  return `<div class="fee-note">${icon('alert', 'sm')} ${esc(m[1])} fee ${p}% paid by the customer: <b>${m[2] === 'LRD' ? fmtLRD(feeU * rate()) : fmtUSD(feeU)}</b> — already in the amount above.</div>`;
+}
+/** Tax / fee lines for receipts. total = goods after discount (USD). */
+function taxFeeLines(r, total) {
+  const out = [];
+  const tc = taxCfg();
+  if (r.taxMode === 'EXCL' && num(r.taxUSD)) out.push([(tc.name || 'Tax') + ' ' + (num(tc.rate) || '') + '%', fmtUSD(r.taxUSD)]);
+  if (r.taxMode === 'INCL' && num(r.taxUSD)) out.push(['Includes ' + (tc.name || 'tax'), fmtUSD(r.taxUSD)]);
+  if (num(r.feeUSD)) out.push(['Payment fee', fmtUSD(r.feeUSD)]);
+  return out;
+}
+function grandOf(r, total) { return total + (r.taxMode === 'EXCL' ? num(r.taxUSD) : 0) + num(r.feeUSD); }
+function taxTin() { const tc = taxCfg(); return tc.on && tc.tin ? `<div class="l small"><span>TIN</span><span>${esc(tc.tin)}</span></div>` : ''; }
+
+/* =====================================================================
+ * Reports screen (Overview + Products, Categories, Stock value, Jobs)
+ * ===================================================================== */
+function viewReports() {
+  const periods = [['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'Last 7 days'], ['month', 'This month'], ['all', 'All time']];
+  const stores = (S.snap.stores || []).filter((s) => s.Status === 'ACTIVE');
+  const myStores = S.session.user.StoreIDs === 'ALL' || (S.session.role && S.session.role.Scope === 'ALL_STORES') ? stores.map((s) => s.StoreID) : String(S.session.user.StoreIDs || '').split(',');
+  const opts = [];
+  if (can('REPORTS_ALL')) opts.push(['all', 'All stores']);
+  stores.filter((s) => myStores.indexOf(s.StoreID) >= 0).forEach((s) => opts.push([s.StoreID, s.Code + ' ' + s.Name]));
+  if (S.ui.reportStore === 'mine') S.ui.reportStore = can('REPORTS_ALL') && store().StoreID === 'HQ' ? 'all' : (myStores.indexOf(store().StoreID) >= 0 ? store().StoreID : (opts[0] || [''])[0]);
+  const v = S.ui.repView || 'overview';
+  const r = reportCache && reportCache.key === S.ui.reportPeriod + '|' + S.ui.reportStore ? reportCache.report : null;
+  if (v === 'overview' && !r && !S.ui.repLoading && !S.ui.repError && S.session.token && navigator.onLine) setTimeout(() => loadReport(), 0);
+  const views = REP_VIEWS.filter((x) => x[0] === 'overview' || (x[0] === 'jobs' ? feature('Contracts') && can('CONTRACT_MANAGE') : can('VIEW_COST_PROFIT')));
+  return `<div class="page-head"><div><h2>Reports ${helpBtn('reports')}</h2><div class="sub">${curTwo() ? 'Amounts in ' + esc(curName('USD')) + ', with ' + esc(curName('LRD')) + ' underneath' : 'Amounts in ' + esc(curName('USD'))}</div></div>
+      <select id="rep-store" data-input="rep-store" style="max-width:280px">${opts.map((o) => `<option value="${esc(o[0])}" ${S.ui.reportStore === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select></div>
+    ${views.length > 1 ? `<div class="seg rep-views">${views.map((x) => `<button class="${v === x[0] ? 'on' : ''}" data-act="rep-view" data-v="${x[0]}">${x[1]}</button>`).join('')}</div>` : ''}
+    ${v === 'overview' ? `<div class="tabs">${periods.map((p) => `<button class="tab ${S.ui.reportPeriod === p[0] ? 'on' : ''}" data-act="rep-period" data-p="${p[0]}">${p[1]}</button>`).join('')}
+      <button class="tab" data-act="rep-load">${icon('sync', 'sm')} Refresh</button></div>
+    <div style="margin:-.3rem 0 .6rem">${r ? freshLine(reportCache.at, S.ui.repLoading) + (reportCache.offline ? ' <span class="badge warn">offline copy — not live figures</span>' : '') : ''}</div>
+    <div id="report-body">${r ? reportBody(r) + taxFeeCard(r) + discountsCard(r) : `<div class="card empty">${S.ui.repLoading ? '<span class="spin"></span> Loading report…' : (S.ui.repError ? esc(S.ui.repError) : 'Tap Refresh to load the report (needs internet).')}</div>`}</div>`
+    : v === 'jobs' ? jobsBody() : pvBody(v === 'stockv' ? 'stock' : v)}`;
+}
+function taxFeeCard(r) {
+  const t = r.totals || {};
+  if (!num(t.taxUSD) && !num(t.feesUSD)) return '';
+  const tc = taxCfg();
+  return `<div class="card" style="margin-top:1rem"><h3>Tax and payment fees</h3><div class="ministats">
+    ${num(t.taxUSD) ? `<div><div class="k">${esc(tc.name || 'Tax')} collected</div><div class="v">${fmtUSD(t.taxUSD)}</div><div class="s">${num(t.taxInclUSD) ? 'inside prices: ' + fmtUSD(t.taxInclUSD) + ' (taken out of profit)' : 'added on top of prices'}</div></div>` : ''}
+    ${num(t.feesUSD) ? `<div><div class="k">Payment fees paid by customers</div><div class="v">${fmtUSD(t.feesUSD)}</div><div class="s">not part of sales — covers mobile-money charges</div></div>` : ''}</div></div>`;
+}
+
+ICONS.wa = '<path d="M20.5 11.6a8.5 8.5 0 0 1-12.6 7.5L3 20.5l1.4-4.8A8.5 8.5 0 1 1 20.5 11.6z"/><path d="M9 8.5c0 3.6 2.9 6.5 6.5 6.5l1-1.6-2-1-1 .8a4.5 4.5 0 0 1-2.2-2.2l.8-1-1-2z"/>';
+ICONS.home = '<path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v10h13V10"/><path d="M10 20v-5.5h4V20"/>';
+
+/* =====================================================================
+ * v2.2.1: Money list — an entry with several lines shows as one row; where the money went; invoice payments link to the invoice
+ * ===================================================================== */
+const _ma0 = ACT['money-new'];
+ACT['money-new'] = (el) => { S.ui.mLines = null; return _ma0(el); };
+const _lme0 = localMoneyEntry;
+localMoneyEntry = function (r) { return Object.assign(_lme0(r), { groupId: r.groupId || '', pot: r.pot || '', jobId: r.jobId || '' }); };
+function invoiceOfEntry(e) {
+  if (!CONTRACT_INCOME.test(e.category || '')) return null;
+  const no = String(e.description || '').split(' — ')[0].trim();
+  if (!no) return null;
+  const c = (S.contracts || []).find((x) => x.InvoiceNo === no || x.QuoteNo === no);
+  return { no, id: c ? c.ContractID : '' };
+}
+function moneyPartLine(e, many) {
+  return `<div class="ml-part ${e.status === 'DELETED' ? 'del' : ''}"><span class="num"><b class="${e.type === 'expense' ? 'neg' : 'pos'}">${e.type === 'expense' ? '−' : '+'}${fmtCur(e.amount, e.currency)}</b></span>
+    <span class="badge">${e.type === 'expense' ? 'from' : 'into'} ${esc(potLabel(e.pot).toLowerCase())}</span>
+    ${curTwo() ? `<span class="muted small conv">${e.currency === 'USD' ? fmtLRD(e.amountLRD) : fmtUSD(e.amountUSD)}</span>` : ''}
+    ${e.status === 'DELETED' ? '<span class="badge bad">deleted</span>' : ''}${e.unsynced ? ' <span class="badge warn">not synced</span>' : ''}
+    ${many && e.canEdit && e.status !== 'DELETED' ? `<span class="m-acts"><button class="btn sm ghost" data-act="money-edit" data-id="${esc(e.id)}" title="Change this line" aria-label="Change this line">${icon('edit', 'sm')}</button><button class="btn sm ghost danger" data-act="money-del" data-id="${esc(e.id)}" title="Delete this part">${icon('trash', 'sm')}</button></span>` : ''}</div>`;
+}
+function moneyListHtml(list) {
+  const groups = []; const seen = {};
+  list.forEach((e) => {
+    if (e.groupId) { if (seen[e.groupId]) { seen[e.groupId].push(e); return; } seen[e.groupId] = [e]; groups.push(seen[e.groupId]); } else groups.push([e]);
+  });
+  return groups.map((g) => {
+    const e = g[0]; const many = g.length > 1;
+    const allDel = g.every((x) => x.status === 'DELETED');
+    const inv = invoiceOfEntry(e);
+    const live = g.filter((x) => x.status !== 'DELETED');
+    const tot = mLinesTotal(live.map((x) => ({ amount: x.amount, cur: x.currency })));
+    return `<div class="m-row ${allDel ? 'del' : ''} ${many ? 'm-group' : ''}">
+      <span class="m-ic ${e.type}">${icon(e.type === 'expense' ? 'cash' : 'wallet', 'sm')}</span>
+      <span class="grow"><b>${esc(e.category)}</b>${e.notInProfit ? ' <span class="badge">not in profit</span>' : ''}${g.some((x) => x.status === 'EDITED') ? ' <span class="badge brand">edited</span>' : ''}${!many && e.unsynced ? ' <span class="badge warn">not synced</span>' : ''}${allDel ? ` <span class="badge bad">deleted</span>` : ''}
+        ${inv ? ` <button class="badge brand linkish" ${inv.id ? `data-act="job-open" data-id="${esc(inv.id)}"` : 'data-act="go" data-view="contracts"'}>from invoice ${esc(inv.no)}</button>` : ''}
+        <div class="muted small">${fmtDate(e.timestamp)}${e.description ? ' · ' + esc(e.description) : ''}${e.party ? ' · ' + (e.type === 'expense' ? 'to ' : 'from ') + esc(e.party) : ''} · ${esc(userName(e.userId))}${allDel && e.deleteReason ? ' · reason: ' + esc(e.deleteReason) : ''}</div>
+        ${many ? `<div class="ml-parts">${g.map((x) => moneyPartLine(x, true)).join('')}</div>` : ''}</span>
+      <span class="right num">${many ? `<b class="${e.type === 'expense' ? 'neg' : 'pos'}">${e.type === 'expense' ? '−' : '+'}${tot || fmtCur(0, 'USD')}</b><div class="muted small">${g.length} lines</div>`
+        : `<b class="${e.type === 'expense' ? 'neg' : 'pos'}">${e.type === 'expense' ? '−' : '+'}${fmtCur(e.amount, e.currency)}</b>
+        <div class="muted small">${e.type === 'expense' ? 'from' : 'into'} ${esc(potLabel(e.pot).toLowerCase())}${curTwo() ? ' · ' + (e.currency === 'USD' ? fmtLRD(e.amountLRD) : fmtUSD(e.amountUSD)) : ''}</div>`}</span>
+      ${!many && e.canEdit && e.status !== 'DELETED' ? `<span class="m-acts"><button class="btn sm ghost" data-act="money-edit" data-id="${esc(e.id)}">Edit</button><button class="btn sm ghost danger" data-act="money-del" data-id="${esc(e.id)}" title="Delete">${icon('trash', 'sm')}</button></span>` : '<span class="m-acts"></span>'}
+    </div>`;
+  }).join('');
+}
+
+/* v2.2.1: first-run shop setup also asks one or two currencies */
+function firstRunCurrency() {
+  if (!S.snap.v22) return '';
+  const two = curTwo();
+  return `<div class="field"><label>Money you take</label><div class="seg"><label><input type="radio" name="fr_mode" value="TWO" ${two ? 'checked' : ''}> Two currencies</label><label><input type="radio" name="fr_mode" value="ONE" ${two ? '' : 'checked'}> One currency</label></div></div>
+    <div class="grid2"><div class="field"><label>Main currency (code · symbol)</label><div class="row" style="gap:.3rem"><input name="fr_mc" list="cur-codes" value="${esc(curName('USD'))}" maxlength="4" style="width:90px"><input name="fr_ms" value="${esc(curSym('USD'))}" maxlength="4" style="width:80px"></div></div>
+      <div class="field"><label>Second currency <span class="muted small">(two only)</span></label><div class="row" style="gap:.3rem"><input name="fr_sc" list="cur-codes" value="${esc(curName('LRD'))}" maxlength="4" style="width:90px"><input name="fr_ss" value="${esc(curSym('LRD'))}" maxlength="4" style="width:80px"></div></div></div>
+    <datalist id="cur-codes">${CUR_PRESETS.map((c) => `<option value="${c[0]}">${c[1]}</option>`).join('')}</datalist>`;
+}
+async function firstRunSaveCurrency(f) {
+  const mode = f.querySelector('input[name=fr_mode]:checked'); if (!mode) return;
+  const ch = { CurrencyMode: mode.value, MainCurrency: f.fr_mc.value, MainSymbol: f.fr_ms.value, SecondCurrency: f.fr_sc.value, SecondSymbol: f.fr_ss.value };
+  const same = ch.CurrencyMode === (curTwo() ? 'TWO' : 'ONE') && ch.MainCurrency.trim().toUpperCase() === curName('USD') && ch.MainSymbol.trim() === curSym('USD') &&
+    ch.SecondCurrency.trim().toUpperCase() === curName('LRD') && ch.SecondSymbol.trim() === curSym('LRD');
+  if (!same) await adminCall('updateSettings', { settings: ch });
+}
 
 boot();

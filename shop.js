@@ -12,13 +12,20 @@
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const esc = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const num = (v) => { const n = Number(v); return isFinite(n) ? n : 0; };
-  const usd = (n) => '$' + num(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const lrd = (n) => 'L$' + Math.round(num(n)).toLocaleString('en-US');
+  const cur = () => (S && S.data && S.data.currency) || { two: true, main: { symbol: '$' }, second: { symbol: 'L$' } };
+  const usd = (n) => cur().main.symbol + num(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const lrd = (n) => cur().second.symbol + Math.round(num(n)).toLocaleString('en-US');
   const money = (n, c) => (c === 'LRD' ? lrd(n) : usd(n));
   const qtyFmt = (q) => (Math.round(num(q) * 100) / 100).toLocaleString('en-US');
   const uuid = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID() : 'o' + Date.now() + Math.random().toString(16).slice(2));
-  const keep = { get: (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-    set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode / full */ } } };
+  /* v2.1.1.1: each business's shop keeps its own orders, cart and saved catalogue on the phone */
+  const NS = GAS ? '' : 'shop@' + location.pathname.replace(/[^/]*$/, '') + '|';
+  const keep = { get: (k, d) => { try { const v = localStorage.getItem(NS + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set: (k, v) => { try { localStorage.setItem(NS + k, JSON.stringify(v)); } catch (e) { /* private mode / full */ } } };
+  /* the customer's own name, phone and address from before are offered once to the new storage (orders are not:
+   * the old list mixed shops together) */
+  try { if (NS && localStorage.getItem(NS + 'shop-customer') === null && localStorage.getItem('shop-customer') !== null) {
+    localStorage.setItem(NS + 'shop-customer', localStorage.getItem('shop-customer')); } } catch (e) { /* ignore */ }
 
   const IC = {
     bag: '<path d="M6 7h12l-1 13H7L6 7z"/><path d="M9 7a3 3 0 0 1 6 0"/>',
@@ -442,6 +449,7 @@
           ${hasP ? `<button type="button" class="${c.method === 'PICKUP' ? 'on' : ''}" data-method="PICKUP">Pickup${d.options.pickup.every((o) => !o.fee) ? ' — free' : ''}</button>` : ''}</div>` : ''}
         ${opts.map((o) => `<button type="button" class="opt${c.optionId === o.id ? ' on' : ''}" data-opt="${esc(o.id)}"><span class="rad"></span><span class="t"><b>${esc(o.name)}</b>${o.details ? `<span>${esc(o.details)}</span>` : ''}</span><b>${del ? (o.fee ? money(o.fee, o.currency) : 'Free') : 'Free'}</b></button>`).join('')}
       </section>
+      ${payPick(t)}
       <section class="card2"><h2>Your details</h2>
         <div class="fld"><label for="f-name">Name</label><input id="f-name" name="name" autocomplete="name" value="${esc(c.name)}" required></div>
         <div class="fld"><label for="f-phone">Phone (WhatsApp)</label><input id="f-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" value="${esc(c.phone)}" placeholder="0777 000 000" required></div>
@@ -454,13 +462,27 @@
       <p style="text-align:center;color:var(--ink-2);font-size:14px;line-height:1.5">WhatsApp opens with your order written out. Press send — we reply to confirm and share payment details.</p>
       </main>`;
   }
+  /* v2.2: the customer says how they will pay; a mobile-money fee is shown before sending */
+  function payOpts() { return (S.data && S.data.pay) || []; }
+  function payChosen() { const o = payOpts(); return o.find((x) => x.code === S.customer.pay) || o[0] || null; }
+  function payFeeText(t, p) {
+    if (!p || !(p.feePct > 0)) return '';
+    return p.currency === 'LRD' ? lrd(t.allLRD * p.feePct / 100) : usd(t.allUSD * p.feePct / 100);
+  }
+  function payPick(t) {
+    const o = payOpts(); if (o.length < 2) return '';
+    const ch = payChosen();
+    return `<section class="card2"><h2>How will you pay?</h2>${o.map((x) => `<button type="button" class="opt${ch && ch.code === x.code ? ' on' : ''}" data-pay="${esc(x.code)}"><span class="rad"></span><span class="t"><b>${esc(x.code === 'COD' && S.customer.method === 'PICKUP' ? 'Cash at pickup' : x.name)}</b>${x.feePct ? `<span>Mobile-money fee ${x.feePct}% is added</span>` : ''}</span><b>${x.feePct ? '+' + x.feePct + '%' : ''}</b></button>`).join('')}</section>`;
+  }
   function sumHTML(t, del) {
     const rows = [];
     if (t.u || !t.l) rows.push(`<div><span>Items${t.l ? ' in US$' : ''}</span><b>${usd(t.u)}</b></div>`);
     if (t.l) rows.push(`<div><span>Items${t.u ? ' in L$' : ''}</span><b>${lrd(t.l)}</b></div>`);
     if (del) rows.push(`<div><span>Delivery${t.opt ? ' — ' + esc(t.opt.name) : ''}</span><b>${t.opt ? (t.fee ? money(t.fee, t.feeCur) : 'Free') : 'Choose area'}</b></div>`);
     else if (S.customer.method === 'PICKUP') rows.push('<div><span>Pickup</span><b>Free</b></div>');
-    rows.push(`<div class="tot"><span style="color:var(--ink);font-weight:700">To pay</span><b>${t.text}</b></div>`);
+    const pc = payChosen();
+    if (pc && pc.feePct > 0) rows.push(`<div><span>${esc(pc.name)} fee ${pc.feePct}%</span><b>${payFeeText(t, pc)}</b></div>`);
+    rows.push(`<div class="tot"><span style="color:var(--ink);font-weight:700">To pay</span><b>${pc && pc.feePct > 0 ? (pc.currency === 'LRD' ? lrd(t.allLRD * (1 + pc.feePct / 100)) : usd(t.allUSD * (1 + pc.feePct / 100))) : t.text}</b></div>`);
     if (t.mixed) rows.push(`<span class="note">You can pay all in US$ (about ${usd(t.allUSD)}) or all in L$ (about ${lrd(t.allLRD)}) at today's rate — we confirm the amount on WhatsApp.</span>`);
     return rows.join('');
   }
@@ -665,6 +687,7 @@
     if ('rm' in ds) { S.cart = S.cart.filter((c) => c.key !== ds.rm); saveCart(); render(); return; }
     if ('method' in ds) { S.customer.method = ds.method; S.customer.optionId = ''; defaultOption(); saveCustomer(); render(); return; }
     if ('opt' in ds) { S.customer.optionId = ds.opt; saveCustomer(); render(); return; }
+    if ('pay' in ds) { S.customer.pay = ds.pay; saveCustomer(); render(); return; }
     if ('send' in ds) { send(); return; }
     if ('zoom' in ds) { const p = product(S.view.id); const pics = [p.image].concat(p.images || []).filter(Boolean); S.layer = { zoom: pics[Number(ds.zoom)] }; renderLayer(); return; }
   });
@@ -712,7 +735,7 @@
     S.sending = true; S.error = ''; render();
     try {
       S.orderRef = S.orderRef || uuid();
-      const r = await call('shopOrder', { store: S.ref, clientRef: S.orderRef, name: c.name, phone: c.phone, method: c.method, optionId: c.optionId,
+      const r = await call('shopOrder', { store: S.ref, clientRef: S.orderRef, name: c.name, phone: c.phone, method: c.method, optionId: c.optionId, payMethod: (payChosen() || {}).code,
         address: c.address, note: c.note, items: cartLines().map(({ l }) => ({ id: l.id, qty: l.qty, custom: l.custom || undefined })) });
       S.done = r; S.orderRef = null;
       const hist = myOrders().filter((x) => x.no !== r.orderNo); hist.unshift({ no: r.orderNo, phone: c.phone, at: Date.now(), usd: r.totalUSD, lrd: r.totalLRD, store: S.ref }); keep.set('shop-orders', hist.slice(0, 20));
